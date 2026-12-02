@@ -1985,12 +1985,26 @@ def _handle_attachment(sg_session, attachment, project_name):
     # download SG attachment local temprarily
     tmp_dir = tempfile.mkdtemp() # these will stay but nevermind
     tmp_file = os.path.join(tmp_dir, attachment["name"])
+    # The session token used to download is cached by shotgun_api3
+    # and might expires on long-running services. Force new token.
+    # Other RPC API calls go through authentication params, which are
+    # not available for download.
+    sg_session.config.session_token = None
     local_path = sg_session.download_attachment(
         attachment, file_path=tmp_file
     )
     if not local_path or not os.path.exists(local_path):
         log.debug(f"Failed to download SG attachment: {attachment}")
         return
+    # Check content, must not be html content
+    with open(local_path, "rb") as stream:
+        header = stream.read(64).lstrip().lower()
+        if header.startswith((b"<!doctype html", b"<html")):
+            log.error(
+                f"SG annotation content returned an HTML page instead of attachment "
+                f"{attachment['name']}, skipping it."
+            )
+            return
     mime_type, _ = mimetypes.guess_type(local_path)
 
     # upload to AYON
