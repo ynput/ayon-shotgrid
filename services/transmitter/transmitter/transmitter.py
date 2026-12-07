@@ -294,7 +294,9 @@ class ShotgridTransmitter:
             ),
             summary=None,
             payload={},
-            finished=True,
+            # Finished only once every project synced: the next run starts
+            # from the last finished run, also after a crash.
+            finished=False,
             store=True,
         )
         if isinstance(response, str):

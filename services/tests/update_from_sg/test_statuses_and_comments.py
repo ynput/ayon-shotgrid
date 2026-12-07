@@ -128,7 +128,9 @@ def test_update_comment_from_note_keeps_mentions():
 
     kwargs = update.call_args.kwargs
     assert kwargs["body"] == "[Bob Smith](user:bob) looks great"
-    assert kwargs["data"]["sg_synced"] == {
-        "body": "[Bob Smith](user:bob) looks great",
-        "files": [],
+    assert kwargs["data"] == {
+        "sg_synced": {
+            "body": "[Bob Smith](user:bob) looks great",
+            "files": {},
+        }
     }

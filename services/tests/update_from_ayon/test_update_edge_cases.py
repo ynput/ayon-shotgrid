@@ -149,14 +149,17 @@ def test_attrib_change_with_unmapped_first_key(
     hub_and_project["hub"].custom_attribs_map["resolutionWidth"] = (
         "resolution_width"
     )
-    _react(
-        hub_and_project,
-        shot_entity,
-        _event(
-            "entity.folder.attrib_changed",
-            {"fps": 25.0, "resolutionWidth": 2048},
-        ),
-    )
+    # no child folders or tasks inherit the attribute
+    with mock.patch("ayon_api.get_tasks", return_value=[]), \
+         mock.patch("ayon_api.get_folders", return_value=[]):
+        _react(
+            hub_and_project,
+            shot_entity,
+            _event(
+                "entity.folder.attrib_changed",
+                {"fps": 25.0, "resolutionWidth": 2048},
+            ),
+        )
 
     sg_shot = _sg_shot(hub_and_project, ["sg_resolution_width"])
     assert sg_shot["sg_resolution_width"] == 2048
@@ -334,4 +337,24 @@ def test_failed_flow_update_fails_event(hub_and_project, sg_shot_entity):
                 hub_and_project,
                 shot_entity,
                 _event("entity.folder.status_changed", "Final"),
+            )
+
+
+def test_failed_inherited_update_fails_event(hub_and_project, sg_shot_entity):
+    """ Children inheriting a changed attribute must not stay stale. """
+    _, shot_entity = sg_shot_entity
+    hub_and_project["hub"].custom_attribs_map["resolutionWidth"] = (
+        "resolution_width"
+    )
+    with mock.patch(
+        "ayon_shotgrid_hub.update_from_ayon._update_sg_inherited_children",
+        side_effect=ConnectionError("Flow unreachable"),
+    ):
+        with pytest.raises(ConnectionError):
+            _react(
+                hub_and_project,
+                shot_entity,
+                _event(
+                    "entity.folder.attrib_changed", {"resolutionWidth": 2048}
+                ),
             )

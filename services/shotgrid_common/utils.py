@@ -106,14 +106,14 @@ def get_comment_sync_state(body: str, activity_data: dict) -> dict:
         activity_data (dict): The comment data, holding its files.
 
     Returns:
-        dict: The comment text and its sorted file names.
+        dict: The comment text and its files, file id to file name.
     """
     return {
         "body": body,
-        "files": sorted(
-            get_comment_file_name(comment_file)
+        "files": {
+            comment_file["id"]: get_comment_file_name(comment_file)
             for comment_file in activity_data.get("files") or []
-        ),
+        },
     }
 
 
@@ -1890,15 +1890,15 @@ def handle_reply(sg_ay_dict, sg_session, entity_hub):
             sg_note_type="Reply",
         )
     else:
-        activity_data = ayon_comment["activityData"]
-        activity_data["sg_note_type"] = "Reply"
-        activity_data["sg_synced"] = get_comment_sync_state(
-            content, activity_data)
         ayon_api.update_activity(
             project_name,
             ayon_comment["activityId"],
             body=content,
-            data=activity_data,
+            data={
+                "sg_note_type": "Reply",
+                "sg_synced": get_comment_sync_state(
+                    content, ayon_comment["activityData"]),
+            },
         )
 
 
@@ -1952,13 +1952,12 @@ def _update_comment(
     sg_atchmts = list(sg_note.get("attachments") or [])
     sg_atchmt_names = [atchmt["name"] for atchmt in sg_atchmts]
 
-    file_ids = []
-    file_names = []
+    # file id -> file name
+    files = {}
     for ay_atchmt in ay_atchmts:
         ay_atchmt_name = get_comment_file_name(ay_atchmt)
         if ay_atchmt_name in sg_atchmt_names:
-            file_ids.append(ay_atchmt["id"])
-            file_names.append(ay_atchmt_name)
+            files[ay_atchmt["id"]] = ay_atchmt_name
             idx = sg_atchmt_names.index(ay_atchmt_name)
             del sg_atchmts[idx]
             del sg_atchmt_names[idx]
@@ -1966,26 +1965,20 @@ def _update_comment(
     # only new attachments are left, the existing ones were removed above
     for sg_atchmt in sg_atchmts:
         if atch_id := _handle_attachment(sg_session, sg_atchmt, project_name):
-            file_ids.append(atch_id)
-            file_names.append(sg_atchmt["name"])
+            files[atch_id] = sg_atchmt["name"]
 
     files_changed = (
-        sorted(file_ids)
-        != sorted(ay_atchmt["id"] for ay_atchmt in ay_atchmts)
+        sorted(files) != sorted(ay_atchmt["id"] for ay_atchmt in ay_atchmts)
     )
     if content == prev_content and not files_changed:
         return ay_activity_id
 
-    activity_data["sg_synced"] = {
-        "body": content,
-        "files": sorted(file_names),
-    }
     ayon_api.update_activity(
         project_name,
         ay_activity_id,
         body=content,
-        data=activity_data,
-        file_ids=file_ids,
+        data={"sg_synced": {"body": content, "files": files}},
+        file_ids=list(files),
     )
     return ay_activity_id
 
@@ -2155,17 +2148,17 @@ def _add_comment(
 ):
     con = ayon_api.get_server_api_connection()
     with con.as_username(ayon_username):
-        attachment_ids = []
-        file_names = []
+        # file id -> file name
+        files = {}
         if sg_note_atchmts := sg_note.get("attachments"):
             for atch in sg_note_atchmts:
                 if atch_id := _handle_attachment(sg_session, atch, project_name):
-                    attachment_ids.append(atch_id)
-                    file_names.append(atch["name"])
+                    files[atch_id] = atch["name"]
+        attachment_ids = list(files)
 
         data = {
             "sg_note_id": sg_note["id"],
-            "sg_synced": {"body": text, "files": sorted(file_names)},
+            "sg_synced": {"body": text, "files": files},
         }
         if sg_note_type != "Note":
             data["sg_note_type"] = sg_note_type

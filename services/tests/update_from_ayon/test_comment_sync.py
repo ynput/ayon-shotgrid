@@ -29,15 +29,18 @@ class FakeActivities:
     def __init__(self, activities):
         self.activities = activities
         self.updates = []
+        self.sent_keys = set()
 
     def get_activities(self, *args, **kwargs):
         return copy.deepcopy(self.activities)
 
     def update_activity(self, project_name, activity_id, data=None, **kw):
         self.updates.append(activity_id)
+        self.sent_keys.update(data or {})
         for activity in self.activities:
             if activity["activityId"] == activity_id:
-                activity["activityData"] = copy.deepcopy(data)
+                # the server merges the sent keys into the comment data
+                activity["activityData"].update(copy.deepcopy(data))
 
 
 def _comment(body, data=None, activity_id=ACTIVITY_ID):
@@ -115,6 +118,8 @@ def test_comment_sync_does_not_repeat(comment_hub):
 
     synced, writes = _sync(hub, mg, fake, entity_dicts)
     assert synced == 1
+    # only the keys owned by the sync are sent, the rest is not overwritten
+    assert fake.sent_keys == {"sg_note_id", "sg_synced"}
     note = mg.find_one(
         "Note", [], ["content", "addressings_to", constants.CUST_FIELD_CODE_ID])
     assert note["content"] == "@Bob please check"
@@ -149,7 +154,7 @@ def test_comment_from_flow_is_not_pushed_back(comment_hub):
     body = "[Bob Smith](user:bob) looks good"
     fake = FakeActivities([_comment(body, {
         "sg_note_id": note["id"],
-        "sg_synced": {"body": body, "files": []},
+        "sg_synced": {"body": body, "files": {}},
     })])
 
     synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
@@ -188,7 +193,7 @@ def test_comment_linked_to_other_note(comment_hub):
     })
     fake = FakeActivities([_comment("my comment", {
         "sg_note_id": note["id"],
-        "sg_synced": {"body": "older text", "files": []},
+        "sg_synced": {"body": "older text", "files": {}},
     })])
 
     synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
@@ -224,7 +229,10 @@ def test_removed_attachment_only(comment_hub):
     fake = FakeActivities([_comment("see files", {
         "sg_note_id": note["id"],
         "files": [{"id": "file_a", "filename": "a.png"}],
-        "sg_synced": {"body": "see files", "files": ["a.png", "b.png"]},
+        "sg_synced": {
+            "body": "see files",
+            "files": {"file_a": "a.png", "file_b": "b.png"},
+        },
     })])
 
     real_find_one = mg.find_one
@@ -304,9 +312,10 @@ def test_failed_upload_retried(comment_hub, tmp_path):
     """ Files are recorded once uploaded, a failed upload is retried on
     the next run without creating another Note. """
     hub, mg, sg_shot = comment_hub
+    # two files can share a name (annotations of different frames)
     files = [
-        {"id": "file_a", "filename": "a.png"},
-        {"id": "file_b", "filename": "annotations/b.png"},
+        {"id": "file_a", "filename": "frame_1/preview.png"},
+        {"id": "file_b", "filename": "frame_2/preview.png"},
     ]
     fake = FakeActivities([_comment("see files", {"files": files})])
 
@@ -317,11 +326,12 @@ def test_failed_upload_retried(comment_hub, tmp_path):
     uploads = []
 
     def upload(entity_type, entity_id, path, **kwargs):
-        name = path.split("/")[-1]
-        if name == "b.png" and "failed" not in uploads:
+        with open(path) as stream:
+            file_id = stream.read()
+        if file_id == "file_b" and "failed" not in uploads:
             uploads.append("failed")
             raise ConnectionError("Flow upload failed")
-        uploads.append(name)
+        uploads.append(file_id)
 
     with mock.patch(
         "ayon_api.download_project_file", side_effect=download
@@ -329,7 +339,7 @@ def test_failed_upload_retried(comment_hub, tmp_path):
         with pytest.raises(RuntimeError):
             _sync(hub, mg, fake, _folder(sg_shot))
         assert fake.activities[0]["activityData"]["sg_synced"] == {
-            "body": "see files", "files": ["a.png"]
+            "body": "see files", "files": {"file_a": "preview.png"}
         }
 
         synced, _ = _sync(hub, mg, fake, _folder(sg_shot))
@@ -338,11 +348,31 @@ def test_failed_upload_retried(comment_hub, tmp_path):
         synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
         assert (synced, writes) == (0, [])
 
-    assert uploads == ["a.png", "failed", "b.png"]
+    assert uploads == ["file_a", "failed", "file_b"]
     assert len(mg.find("Note", [])) == 1
-    assert fake.activities[0]["activityData"]["sg_synced"]["files"] == [
-        "a.png", "b.png"
-    ]
+    assert fake.activities[0]["activityData"]["sg_synced"]["files"] == {
+        "file_a": "preview.png", "file_b": "preview.png"
+    }
+
+
+def test_note_created_before_failed_link(comment_hub):
+    """ A Note created by a run that failed before linking it is reused,
+    not created again. """
+    hub, mg, sg_shot = comment_hub
+    note = mg.create("Note", {
+        "project": hub.sg_project,
+        "content": "please check",
+        constants.CUST_FIELD_CODE_ID: ACTIVITY_ID,
+    })
+    fake = FakeActivities([_comment("please check")])
+
+    synced, _ = _sync(hub, mg, fake, _folder(sg_shot))
+    assert synced == 1
+    assert len(mg.find("Note", [])) == 1
+    assert fake.activities[0]["activityData"]["sg_note_id"] == note["id"]
+
+    synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
+    assert (synced, writes) == (0, [])
 
 
 def test_comment_on_unsynced_entity(comment_hub):

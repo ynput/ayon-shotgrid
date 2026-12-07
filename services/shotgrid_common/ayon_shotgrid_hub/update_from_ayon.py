@@ -563,6 +563,9 @@ def update_sg_entity_from_ayon_event(
                 "inheriting attributes in ShotGrid!",
                 exc_info=True
             )
+            # Fail the event so it is retried, the children would keep
+            # their old values.
+            raise
 
     return sg_entity
 

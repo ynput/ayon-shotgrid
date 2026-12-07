@@ -332,11 +332,13 @@ def test_transmitter_comment_sync_per_project():
 
     with mock.patch.object(
         transmitter.ayon_api, "dispatch_event", return_value={"id": "sync"}
-    ), mock.patch.object(
+    ) as dispatch_event, mock.patch.object(
         transmitter.ayon_api, "update_event"
     ) as update_event:
         trans._sync_comments()
 
+    # a run is only finished once every project synced
+    assert dispatch_event.call_args.kwargs["finished"] is False
     ok_hub.sync_comments.assert_called_once()
     assert update_event.call_args.kwargs["status"] == "failed"
     assert update_event.call_args.kwargs["payload"] == {"synced_comments": 2}
