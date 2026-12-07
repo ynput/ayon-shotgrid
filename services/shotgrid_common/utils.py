@@ -6,6 +6,7 @@ import hashlib
 import logging
 import collections
 import math
+import re
 import tempfile
 from typing import Dict, Optional, Union, Any, List
 
@@ -79,6 +80,45 @@ def get_logger(name: str) -> logging.Logger:
 
 # create logger
 log = get_logger(__name__)
+
+# An AYON mention in comment markdown: `[Label](user:name)`
+MENTION_LINK_REGEX = re.compile(r"\[([^\]]*)\]\(user:([\w.\-]+)\)")
+
+
+def get_comment_file_name(comment_file: dict) -> str:
+    """File name of an AYON comment attachment, without folders.
+
+    Annotations from AYON store a path as the file name.
+    """
+    return comment_file["filename"].split("/")[-1]
+
+
+def get_comment_sync_state(body: str, activity_data: dict) -> dict:
+    """The comment content compared between syncs with Shotgrid.
+
+    Stored as `sg_synced` in the comment data after each sync, in either
+    direction. A comment whose text and files still match was not changed
+    in AYON since, so nothing is pushed back (a pushed Note would otherwise
+    be pushed again on every sync).
+
+    The files map each AYON file id to its Shotgrid Attachment id, recorded
+    where the sync knows it. Here it is not known (None), and Attachments
+    with an unknown id are never removed from Shotgrid.
+
+    Args:
+        body (str): The comment text.
+        activity_data (dict): The comment data, holding its files.
+
+    Returns:
+        dict: The comment text and its files.
+    """
+    return {
+        "body": body,
+        "files": {
+            comment_file["id"]: None
+            for comment_file in activity_data.get("files") or []
+        },
+    }
 
 
 def get_event_hash(event_topic: str, event_id: int) -> str:
@@ -430,11 +470,21 @@ def create_sg_entities_in_ay(
             # Skipping statuses from SG project as they are irrelevant in AYON
             continue
         for status_code, status_name in get_sg_statuses(sg_session, sg_entity_type).items():
-            if status_code.lower() not in ay_status_codes:
-                if status_name.lower() in ay_status_names:
-                    status_name += " (from SG)"
-                project_entity.statuses.create(status_name, short_name=status_code)
-                ay_status_codes.append(status_code)
+            if status_code.lower() in ay_status_codes:
+                continue
+            # Status names are unique in AYON, also among the ones added
+            # here (two entity types can use one name with other codes).
+            if status_name.lower() in ay_status_names:
+                status_name += " (from SG)"
+            if status_name.lower() in ay_status_names:
+                log.warning(
+                    f"Skipping Shotgrid status '{status_code}', AYON "
+                    f"already has a status named '{status_name}'."
+                )
+                continue
+            project_entity.statuses.create(status_name, short_name=status_code)
+            ay_status_codes.append(status_code.lower())
+            ay_status_names.append(status_name.lower())
 
     # Add Project task types by querying ShotGrid Pipeline steps
     sg_steps = [
@@ -1248,6 +1298,60 @@ def get_sg_statuses(
     return sg_statuses
 
 
+def get_ay_status_by_sg_code(
+    project_entity: ProjectEntity,
+    sg_status_code: str,
+):
+    """Find the AYON project status matching a Shotgrid status code.
+
+    AYON short names and Shotgrid codes differ in case (AYON 'RDY' and
+    Shotgrid 'rdy' are the same status), so they are compared ignoring case.
+
+    Returns:
+        Optional[ProjectStatus]: The status, None if the project has none.
+    """
+    if not sg_status_code:
+        return None
+    sg_status_code = sg_status_code.lower()
+    for status in project_entity.statuses:
+        if status.short_name.lower() == sg_status_code:
+            return status
+    return None
+
+
+def get_sg_status_code(
+    project_entity: ProjectEntity,
+    ay_status_name: str,
+    sg_statuses: dict,
+) -> Optional[str]:
+    """Find the Shotgrid status code of an AYON status name.
+
+    Args:
+        project_entity (ProjectEntity): Project holding the AYON statuses.
+        ay_status_name (str): The AYON status name.
+        sg_statuses (dict[str, str]): Shotgrid status codes to their names,
+            as returned by `get_sg_statuses`.
+
+    Returns:
+        Optional[str]: The Shotgrid code, None if Shotgrid has no match.
+    """
+    ay_status = next(
+        (
+            status
+            for status in project_entity.statuses
+            if status.name == ay_status_name
+        ),
+        None
+    )
+    if ay_status is None:
+        return None
+    short_name = ay_status.short_name.lower()
+    for sg_code in sg_statuses:
+        if sg_code.lower() == short_name:
+            return sg_code
+    return None
+
+
 def get_sg_tags(
     sg_session: shotgun_api3.Shotgun
 ) -> dict:
@@ -1402,15 +1506,11 @@ def update_ay_entity_custom_attributes(
             # Entity hub expects the statuses to be provided with the `name` and
             # not the `short_name` (which is what we get from SG) so we convert
             # the short name back to the long name before setting it
-            status_mapping = {
-                status.short_name: status
-                for status in ay_project.statuses
-            }
-            new_status = status_mapping.get(attrib_value)
+            new_status = get_ay_status_by_sg_code(ay_project, attrib_value)
             if new_status and ay_entity.entity_type in new_status.scope:
                 ay_entity.status = new_status.name
             else:
-                logging.warning(
+                log.warning(
                     f"Status '{attrib_value}' not available"
                     f" for {ay_entity.entity_type}."
                 )
@@ -1418,7 +1518,7 @@ def update_ay_entity_custom_attributes(
             if hasattr(ay_entity, "assignees"):
                 ay_entity.assignees = attrib_value
             else:
-                logging.warning(
+                log.warning(
                     "Assignees sync not available with current"
                     " ayon-python-api version."
                 )
@@ -1565,11 +1665,10 @@ def create_new_ayon_entity(
         # Entity hub expects the statuses to be provided with the `name` and
         # not the `short_name` (which is what we get from SG) so we convert
         # the short name back to the long name before setting it
-        status_mapping = {
-            status.short_name: status.name
-            for status in entity_hub.project_entity.statuses
-        }
-        new_status_name = status_mapping.get(status)
+        new_status = get_ay_status_by_sg_code(
+            entity_hub.project_entity, status
+        )
+        new_status_name = new_status.name if new_status else None
         if not new_status_name:
             log.warning(
                 "Status with short name '%s' doesn't exist in project", status
@@ -1741,6 +1840,7 @@ def handle_comment(sg_ay_dict, sg_session, entity_hub):
             ay_parent_entity["entity_type"],
             ayon_comment,
             sg_note,
+            content,
         )
     #updates SG with AYON comment id
     sg_session.update(
@@ -1791,13 +1891,18 @@ def handle_reply(sg_ay_dict, sg_session, entity_hub):
             ayon_user_name,
             content,
             sg_reply,
+            sg_note_type="Reply",
         )
     else:
         ayon_api.update_activity(
             project_name,
             ayon_comment["activityId"],
             body=content,
-            data=ayon_comment["activityData"],
+            data={
+                "sg_note_type": "Reply",
+                "sg_synced": get_comment_sync_state(
+                    content, ayon_comment["activityData"]),
+            },
         )
 
 
@@ -1807,15 +1912,43 @@ def _update_comment(
     ay_parent_entity,
     ay_parent_entity_type,
     ayon_comment,
-    sg_note
+    sg_note,
+    content,
 ):
+    """Update an AYON comment from its Shotgrid Note.
+
+    The comment gets the Note content and the Note attachments. Nothing is
+    written when both already match.
+
+    Args:
+        content (str): The Note content converted for AYON, with mentions.
+
+    Returns:
+        str: The AYON comment id.
+    """
     ay_activity_id = ayon_comment["activityId"]
     prev_content = ayon_comment["body"]
+
+    # A Note made from this comment holds its text with the mentions as
+    # plain names: the text did not change, keep the comment's mentions and
+    # only add users newly addressed in Shotgrid.
+    if sg_note["content"] == MENTION_LINK_REGEX.sub(
+        lambda match: match.group(1), prev_content
+    ):
+        mentioned = {
+            match.group(2)
+            for match in MENTION_LINK_REGEX.finditer(prev_content)
+        }
+        new_mentions = [
+            match.group(0)
+            for match in MENTION_LINK_REGEX.finditer(content)
+            if match.group(2) not in mentioned
+        ]
+        content = " ".join(new_mentions + [prev_content])
 
     # Compare comment origin (parent)
     prev_origin_id = ayon_comment["activityData"]["origin"]["id"]
     new_origin_id = ay_parent_entity.id
-    new_origin = None
     if prev_origin_id != new_origin_id:
         new_origin = {
             "id": ay_parent_entity.id,
@@ -1826,49 +1959,77 @@ def _update_comment(
             new_origin["subtype"] = ay_parent_entity["folder_type"]  # Version defines no folder type
         except KeyError:
             pass
-    if (sg_note["content"] != prev_content or new_origin):
-        if new_origin:
-            # TODO this statement seem to have no effect.
-            # It seems that re-parenting a comment has not to be implemented in API
-            log.warning(
-                "Cannot re-parent comment from %r to new folder %r "
-                "due to AYON api limitation.",
-                ayon_comment["activityData"]["origin"],
-                new_origin
-            )
-            # ayon_comment["activityData"]["origin"] = new_origin
+        # It seems that re-parenting a comment has not to be implemented in API
+        log.warning(
+            "Cannot re-parent comment from %r to new folder %r "
+            "due to AYON api limitation.",
+            ayon_comment["activityData"]["origin"],
+            new_origin
+        )
 
-    # check for new or modified attachments#
-    file_ids = []
-    if sg_note.get("attachments"):
-        sg_atchmts = sg_note["attachments"].copy()
-        ay_atchmts = ayon_comment["activityData"].get("files", []).copy()
-        sg_atchmt_names = [atchmt["name"] for atchmt in sg_atchmts]
+    # Keep the AYON files that are still on the Note, add the new ones.
+    activity_data = ayon_comment["activityData"]
+    ay_atchmts = activity_data.get("files") or []
+    sg_atchmts = list(sg_note.get("attachments") or [])
+    synced_files = (activity_data.get("sg_synced") or {}).get("files") or {}
 
-        for ay_atchmt in ay_atchmts:
-            ay_atchmt_name = ay_atchmt["filename"]
-            if ay_atchmt_name in sg_atchmt_names:
-                file_ids.append(ay_atchmt["id"])
-                idx = sg_atchmt_names.index(ay_atchmt_name)
-                del sg_atchmts[idx]
-                del sg_atchmt_names[idx]
-            else: # delete ayon attachment? or should i just keep it on the ayon server?
-                # ayon_api.delete_file( # that's not available :`(
-                #     endpoint=f"projects/{project_name}/files/{ay_atchmt['id']}"
-                # )
-                pass
+    # AYON file id -> Shotgrid Attachment id (None when not certain)
+    files = {}
+    # Files whose Attachment id is recorded keep it, or are dropped when
+    # that Attachment was removed from the Note.
+    for ay_atchmt in ay_atchmts:
+        sg_atchmt_id = synced_files.get(ay_atchmt["id"])
+        if sg_atchmt_id is None:
+            continue
+        sg_atchmt = next(
+            (
+                sg_atchmt
+                for sg_atchmt in sg_atchmts
+                if sg_atchmt["id"] == sg_atchmt_id
+            ),
+            None
+        )
+        if sg_atchmt is not None:
+            files[ay_atchmt["id"]] = sg_atchmt_id
+            sg_atchmts.remove(sg_atchmt)
 
-        for sg_atchmt in sg_atchmts:
-            # we can assume only new attachments here bc we popped the already existing ones
-            if atch_id := _handle_attachment(sg_session, sg_atchmt, project_name):
-                file_ids.append(atch_id)
+    # Other files match by name. A file recorded without an id stays
+    # without one, and with several Attachments of that name the one a file
+    # came from is not known: such files never get an id, so they are never
+    # removed from the Note by id.
+    for ay_atchmt in ay_atchmts:
+        file_id = ay_atchmt["id"]
+        if synced_files.get(file_id) is not None:
+            continue
+        ay_atchmt_name = get_comment_file_name(ay_atchmt)
+        same_name = [
+            sg_atchmt
+            for sg_atchmt in sg_atchmts
+            if sg_atchmt["name"] == ay_atchmt_name
+        ]
+        if not same_name:
+            continue
+        known = file_id not in synced_files and len(same_name) == 1
+        files[file_id] = same_name[0]["id"] if known else None
+        sg_atchmts.remove(same_name[0])
 
-    ayon_api.update_activity(   #! gotta check if this causes notes to be updated everytime
+    # only new attachments are left, the existing ones were removed above
+    for sg_atchmt in sg_atchmts:
+        if atch_id := _handle_attachment(sg_session, sg_atchmt, project_name):
+            files[atch_id] = sg_atchmt["id"]
+
+    files_changed = (
+        sorted(files) != sorted(ay_atchmt["id"] for ay_atchmt in ay_atchmts)
+    )
+    if content == prev_content and not files_changed:
+        return ay_activity_id
+
+    ayon_api.update_activity(
         project_name,
         ay_activity_id,
-        body=sg_note["content"],
-        data=ayon_comment["activityData"],
-        file_ids=file_ids,
+        body=content,
+        data={"sg_synced": {"body": content, "files": files}},
+        file_ids=list(files),
     )
     return ay_activity_id
 
@@ -2034,14 +2195,24 @@ def _add_comment(
     ayon_username,
     text,
     sg_note,
+    sg_note_type="Note",
 ):
     con = ayon_api.get_server_api_connection()
     with con.as_username(ayon_username):
-        attachment_ids = []
+        # AYON file id -> Shotgrid Attachment id
+        files = {}
         if sg_note_atchmts := sg_note.get("attachments"):
             for atch in sg_note_atchmts:
                 if atch_id := _handle_attachment(sg_session, atch, project_name):
-                    attachment_ids.append(atch_id)
+                    files[atch_id] = atch["id"]
+        attachment_ids = list(files)
+
+        data = {
+            "sg_note_id": sg_note["id"],
+            "sg_synced": {"body": text, "files": files},
+        }
+        if sg_note_type != "Note":
+            data["sg_note_type"] = sg_note_type
 
         activity_id = ayon_api.create_activity(
             project_name,
@@ -2049,7 +2220,7 @@ def _add_comment(
             ayon_entity_type,
             "comment",
             body=text,
-            data={"sg_note_id": sg_note["id"]},
+            data=data,
             file_ids=attachment_ids,
         )
         log.info(f"Created note {activity_id}")
@@ -2139,17 +2310,18 @@ def create_new_sg_entity(
         and ay_entity.folder_type == "Asset"
     ):
         sg_type = "Asset"
-        # get name form sg_parent_entity
-        parent_entity_name = sg_parent_entity.get("name")
-
-        if not parent_entity_name:
-            # Try to get AssetCategory type name and use it as
-            # SG asset type. If not found, use None.
-            parent_entity = ay_entity.parent
-            parent_entity_name = parent_entity.name
-            asset_type = parent_entity_name.capitalize()
-        else:
-            asset_type = None
+        # The parent folder gives the asset type. An AssetCategory folder
+        # keeps the Shotgrid asset type as its label. Assets directly under
+        # the project have no type.
+        asset_type = None
+        parent_entity = ay_entity.parent
+        if parent_entity is not None and parent_entity.entity_type != "project":
+            if parent_entity.folder_type == "AssetCategory":
+                asset_type = (
+                    parent_entity.label or parent_entity.name.capitalize()
+                )
+            else:
+                asset_type = parent_entity.name.capitalize()
 
         log.debug(f"Creating Asset '{ay_entity.name}' of type '{asset_type}'")
 
@@ -2253,13 +2425,13 @@ def create_new_sg_entity(
                 break
 
         if project_entity:
-            ay_statuses = {
-                status.name: status.short_name
-                for status in project_entity.statuses
-            }
-            ay_status = ay_statuses.get(ay_entity.status)
-            if ay_status and ay_status in get_sg_statuses(sg_session, sg_type):
-                data["sg_status_list"] = ay_status
+            sg_status_code = get_sg_status_code(
+                project_entity,
+                ay_entity.status,
+                get_sg_statuses(sg_session, sg_type),
+            )
+            if sg_status_code:
+                data["sg_status_list"] = sg_status_code
 
     # Fill up data with any extra attributes from AYON we want to sync to SG
     own_values = dict(ay_entity.attribs.items())

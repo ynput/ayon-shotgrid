@@ -23,6 +23,7 @@ from utils import (
     get_sg_custom_attributes_data,
     create_new_sg_entity,
     upload_ay_reviewable_to_sg,
+    get_sg_status_code,
     get_sg_statuses,
 )
 
@@ -107,10 +108,6 @@ def match_ayon_hierarchy_in_shotgrid(
     ay_project_sync_status = "Synced"
     processed_ids = set()
 
-    ay_statuses = {
-        status.name: status.short_name
-        for status in  entity_hub.project_entity.statuses
-    }
     all_sg_statuses = {}
 
     while ay_entity_deck:
@@ -150,16 +147,8 @@ def match_ayon_hierarchy_in_shotgrid(
         sg_entity_type = ay_entity.attribs.get(SHOTGRID_TYPE_ATTRIB, "")
         sg_dict_id = f"{sg_entity_type}_{sg_entity_id}"
 
-        if sg_entity_id and sg_entity_id == "removed":
-            # if SG entity is removed then it is marked as "removed"
-            log.info(
-                f"Entity '{ay_entity.name}' was removed from "
-                "ShotGrid, skipping..."
-            )
-            continue
-        elif sg_entity_id:
-            sg_entity_id = int(sg_entity_id)
-
+        # AssetCategory folders hold the category name as their ShotGrid
+        # ID, check them before the ID is read as a number.
         if sg_entity_type == "AssetCategory":
             log.warning(
                 f"Entity '{ay_entity.name}' is an AssetCategory, skipping..."
@@ -169,6 +158,16 @@ def match_ayon_hierarchy_in_shotgrid(
                 entity_hub, ay_entity_deck, ay_entity, sg_ay_parent_entity
             )
             continue
+
+        if sg_entity_id and sg_entity_id == "removed":
+            # if SG entity is removed then it is marked as "removed"
+            log.info(
+                f"Entity '{ay_entity.name}' was removed from "
+                "ShotGrid, skipping..."
+            )
+            continue
+        elif sg_entity_id:
+            sg_entity_id = int(sg_entity_id)
 
         # make sure we don't process the same entity twice
         if sg_dict_id in processed_ids:
@@ -217,9 +216,11 @@ def match_ayon_hierarchy_in_shotgrid(
                 sg_statuses = get_sg_statuses(sg_session, sg_entity_type)
                 all_sg_statuses[sg_entity_type] = sg_statuses.copy()
 
-            short_name = ay_statuses.get(ay_entity.status)
-            if short_name in sg_statuses:
-                attrib_values["status"] = short_name
+            sg_status_code = get_sg_status_code(
+                entity_hub.project_entity, ay_entity.status, sg_statuses
+            )
+            if sg_status_code:
+                attrib_values["status"] = sg_status_code
 
             # Resolved values for folders and tasks, versions do not
             # inherit attributes so their own values are complete.

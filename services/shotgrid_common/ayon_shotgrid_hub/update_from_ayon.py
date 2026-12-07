@@ -8,6 +8,7 @@ import ayon_api
 from ayon_api.exceptions import FolderNotFound
 
 from utils import (
+    get_sg_status_code,
     get_sg_statuses,
     get_sg_tags,
     get_sg_custom_attributes_data,
@@ -273,20 +274,25 @@ def sync_sg_playlist_from_ayon_event(
 
 
 def _get_parent_sg_id_type(ay_entity):
-    """ Recursively find a parent with a valid Shotgrid ID.
+    """ Find the closest parent linked to a Shotgrid entity.
+
+    Generic folders without a Shotgrid link and AssetCategory folders are
+    skipped: an asset category is a field of the Asset in Shotgrid, not an
+    entity, and its folder holds the category name instead of an id.
     """
-    # Sync new Asset parented under an AssetCategory.
-    # Sync children of a generic Folder.
-    sg_parent_id = ay_entity.parent.attribs.get(SHOTGRID_ID_ATTRIB)
-    sg_parent_type = ay_entity.parent.attribs.get(SHOTGRID_TYPE_ATTRIB)
+    parent = ay_entity.parent
+    while parent is not None:
+        sg_parent_id = parent.attribs.get(SHOTGRID_ID_ATTRIB)
+        sg_parent_type = parent.attribs.get(SHOTGRID_TYPE_ATTRIB)
+        if (
+            sg_parent_id
+            and sg_parent_type
+            and sg_parent_type != "AssetCategory"
+        ):
+            return sg_parent_id, sg_parent_type
+        parent = parent.parent
 
-    if sg_parent_id and sg_parent_type:
-        return sg_parent_id, sg_parent_type
-
-    elif not ay_entity.parent:
-        return None, None
-
-    return _get_parent_sg_id_type(ay_entity.parent)
+    return None, None
 
 
 def _get_sg_parent_entity(sg_session, ay_entity, ayon_event):
@@ -392,6 +398,12 @@ def update_sg_entity_from_ayon_event(
             addon_settings,
         )
 
+        if ay_entity is None:
+            raise ValueError(
+                "Unable to create the Shotgrid entity of "
+                f"{ayon_event['summary']['entityId']}."
+            )
+
         sg_id = ay_entity.attribs.get("shotgridId")
         sg_entity_type = ay_entity.attribs.get("shotgridType")
 
@@ -411,10 +423,13 @@ def update_sg_entity_from_ayon_event(
             CUST_FIELD_CODE_ID: ay_entity["id"]
         }
 
-        try:
-            data_to_update[sg_field_name] = ay_entity["name"]
-        except NotImplementedError:
-            pass  # Version does not have a name.
+        # Only renames send the name: Shotgrid renames only change the AYON
+        # label, so sending the name on other changes would undo them.
+        if ayon_event["topic"].endswith(".renamed"):
+            try:
+                data_to_update[sg_field_name] = ay_entity["name"]
+            except NotImplementedError:
+                pass  # Version does not have a name.
 
         # Add any possible new values to update
         new_attribs = ayon_event["payload"].get("newValue")
@@ -430,31 +445,33 @@ def update_sg_entity_from_ayon_event(
             # got reset to inherit from parent. Gather new values explicitly
             # from the folder entity.
             if None in new_attribs.values():
-                folder_entity = ayon_api.get_folder_by_id(
+                if ay_entity.entity_type == "task":
+                    get_entity_by_id = ayon_api.get_task_by_id
+                else:
+                    get_entity_by_id = ayon_api.get_folder_by_id
+                server_entity = get_entity_by_id(
                     ayon_event["project"],
                     ayon_event["summary"]["entityId"],
                 )
                 new_attribs = {
-                    key: folder_entity["attrib"].get(key)
+                    key: server_entity["attrib"].get(key)
                     for key in new_attribs
                 }
 
-        # Label changed
+        # Label changed, a removed label falls back to the name
         elif ayon_event["topic"].endswith("label_changed"):
             new_value = ayon_event["payload"].get("newValue")
-            data_to_update[sg_field_name] = new_value
+            data_to_update[sg_field_name] = new_value or ay_entity["name"]
             new_attribs = None
 
         # Otherwise it's a tag/status update
         elif ayon_event["topic"].endswith("status_changed"):
             sg_statuses = get_sg_statuses(sg_session, sg_entity_type)
-            ay_statuses = {
-                status.name: status.short_name
-                for status in  ayon_entity_hub.project_entity.statuses
-            }
-            short_name = ay_statuses.get(new_attribs)
-            if short_name in sg_statuses:
-                new_attribs = {"status": short_name}
+            sg_status_code = get_sg_status_code(
+                ayon_entity_hub.project_entity, new_attribs, sg_statuses
+            )
+            if sg_status_code:
+                new_attribs = {"status": sg_status_code}
             else:
                 log.error(
                     f"Unable to update '{sg_entity_type}' with status "
@@ -469,7 +486,7 @@ def update_sg_entity_from_ayon_event(
             sg_tags = get_sg_tags(sg_session)
             for tag_name in tags_event_list:
                 if tag_name.lower() in sg_tags:
-                    tag_id = sg_tags[tag_name]
+                    tag_id = sg_tags[tag_name.lower()]
                 else:
                     log.info(
                         f"Tag '{tag_name}' not found in ShotGrid, "
@@ -485,7 +502,9 @@ def update_sg_entity_from_ayon_event(
             sg_assignees = []
             for user_name in new_attribs:
                 ayon_user = ayon_api.get_user(user_name)
-                if not ayon_user or not ayon_user["data"].get("sg_user_id"):
+                if not ayon_user or not (ayon_user.get("data") or {}).get(
+                    "sg_user_id"
+                ):
                     log.warning(f"User {user_name} is not synched to SG yet.")
                     continue
                 sg_assignees.append(
@@ -520,7 +539,8 @@ def update_sg_entity_from_ayon_event(
             f"Unable to update {sg_entity_type} <{sg_id}> in ShotGrid!",
             exc_info=True
         )
-        return None
+        # Fail the event so it is retried, the change would be lost.
+        raise
 
     # SG has no inheritance and AYON only sends an event for the
     # changed folder, update any children inheriting the attributes.
@@ -543,6 +563,9 @@ def update_sg_entity_from_ayon_event(
                 "inheriting attributes in ShotGrid!",
                 exc_info=True
             )
+            # Fail the event so it is retried, the children would keep
+            # their old values.
+            raise
 
     return sg_entity
 
@@ -670,15 +693,32 @@ def remove_sg_entity_from_ayon_event(
         )
         return
 
-    sg_type = ayon_event["payload"]["entityData"]["attrib"]["shotgridType"]
+    entity_data = ayon_event["payload"]["entityData"]
+    sg_type = (
+        entity_data["attrib"].get("shotgridType")
+        or entity_data.get("folderType")
+    )
 
-    if not sg_type:
-        sg_type = ayon_event["payload"]["folderType"]
+    if sg_type == "AssetCategory":
+        log.info(
+            f"AssetCategory '{entity_data.get('name')}' has no entity in "
+            "Shotgrid, nothing to remove."
+        )
+        return
 
-    if sg_id and sg_type:
+    try:
+        sg_id = int(sg_id)
+    except (TypeError, ValueError):
+        log.warning(
+            f"Entity '{entity_data.get('path')}' has an invalid ShotGrid "
+            f"ID '{sg_id}', looking it up by its AYON ID."
+        )
+        sg_id = None
+
+    if sg_id:
         sg_entity = sg_session.find_one(
             sg_type,
-            filters=[["id", "is", int(sg_id)]]
+            filters=[["id", "is", sg_id]]
         )
     else:
         sg_entity = sg_session.find_one(
