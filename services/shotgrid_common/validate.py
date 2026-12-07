@@ -89,7 +89,7 @@ def _validate_project_statuses_mapping(
         disabled_statuses = status_data["hidden_values"]["value"]
         sg_statuses = [
             status for status in statuses
-            if statuses not in disabled_statuses
+            if status not in disabled_statuses
         ]
 
         entity_type = (
@@ -103,7 +103,7 @@ def _validate_project_statuses_mapping(
                 continue
 
             for sg_status in sg_statuses:
-                if ay_status.short_name == sg_status:
+                if ay_status.short_name.lower() == sg_status.lower():
                     syncable_statuses.append(sg_status)
 
         if syncable_statuses:
@@ -122,11 +122,16 @@ def _validate_project_statuses_mapping(
     return report
 
 
-def validate_sg_url(sg_url):
+def validate_sg_url(sg_url, verify=True):
     """ Ensure provided shotgrid_server URL is valid.
+
+    Args:
+        sg_url (str): The Flow site URL.
+        verify (bool): Verify the TLS certificate, disabled together with
+            the 'shotgrid_no_ssl_validation' setting.
     """
     try:
-        resp = requests.get(sg_url)
+        resp = requests.get(sg_url, timeout=30, verify=verify)
         if not resp.ok:
             raise RuntimeError(
                 f"Issue reaching {sg_url}: {resp.reason}"

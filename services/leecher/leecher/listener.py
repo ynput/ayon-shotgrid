@@ -10,13 +10,17 @@ import json
 import time
 import signal
 import socket
-import traceback
 from typing import Any
 from pprint import pformat
 
 from utils import (
     get_logger,
     get_event_hash,
+)
+from service_base import (
+    ErrorBackoff,
+    ServiceConfig,
+    get_custom_attribs_map,
 )
 
 from constants import (
@@ -26,9 +30,10 @@ from constants import (
 )
 
 import ayon_api
-import shotgun_api3
 
-import validate
+# A Flow event that keeps failing to dispatch is skipped after this many
+# attempts, so it cannot stall the leecher.
+MAX_DISPATCH_ATTEMPTS = 5
 
 # TODO: remove hash in future since it is only used as backward compatibility
 LAST_EVENT_QUERY = """query LastShotgridEvent($eventTopic: String!) {
@@ -57,86 +62,39 @@ class ShotgridListener:
         self.log.info("Initializing the Shotgrid Listener.")
 
         try:
-            self.settings = ayon_api.get_service_addon_settings()
-            service_settings = self.settings["service_settings"]
+            self.config = ServiceConfig.from_server()
+        except Exception:
+            self.log.error("Unable to get Addon settings from the server.")
+            raise
 
-            self.sg_url = self.settings["shotgrid_server"]
-            self.sg_project_code_field = self.settings[
-                "shotgrid_project_code_field"]
-
-            # get server op related ShotGrid script api properties
-            shotgrid_secret = ayon_api.get_secret(
-                service_settings["script_key"])
-
-            if isinstance(shotgrid_secret, list):
-                raise ValueError(
-                    "Shotgrid API Key not found. Make sure to set it in the "
-                    "Addon System settings. "
-                    "`ayon+settings://shotgrid/service_settings/script_key`"
-                )
-
-            self.sg_api_key = shotgrid_secret.get("value")
-            if not self.sg_api_key:
-                raise ValueError(
-                    "Shotgrid API Key not found. Make sure to set it in the "
-                    "Addon System settings."
-                )
-
-            self.sg_script_name = service_settings["script_name"]
-            if not self.sg_script_name:
-                raise ValueError(
-                    "Shotgrid Script Name not found. Make sure to set it in "
-                    "the Addon System settings."
-                )
-
-            self.custom_attribs_map = {
-                attr["ayon"]: attr["sg"]
-                for attr in self.settings["compatibility_settings"]["custom_attribs_map"]  # noqa: E501
-                if attr["sg"]
-            }
-            self.custom_sg_attribs = set(self.custom_attribs_map.values())
-
-            self.custom_attribs_map.update({
-                "status": "status_list",
-                "tags": "tags",
-                "assignees": "task_assignees"
-            })
-
-            self.sg_enabled_entities = self.settings["compatibility_settings"]["shotgrid_enabled_entities"]  # noqa: E501
-
-            try:
-                self.shotgrid_polling_frequency = int(
-                    service_settings["polling_frequency"]
-                )
-            except Exception:
-                self.shotgrid_polling_frequency = 10
-
-        except Exception as e:
-            self.log.error(
-                "Unable to get Addon settings from the server.")
-            raise e
-
-        # SSL validation
-        if self.settings.get("shotgrid_no_ssl_validation", False):
-            shotgun_api3.NO_SSL_VALIDATION = True
-            self.log.info("SSL validation is disabled.")
+        self.settings = self.config.settings
+        self.sg_url = self.config.sg_url
+        self.sg_script_name = self.config.sg_script_name
+        self.sg_project_code_field = self.config.sg_project_code_field
+        self.sg_enabled_entities = self.config.sg_enabled_entities
+        self.shotgrid_polling_frequency = self.config.polling_frequency
+        # Mapped custom fields only, without status, tags and assignees.
+        self.custom_sg_attribs = set(
+            get_custom_attribs_map(
+                self.settings, include_builtins=False
+            ).values()
+        )
 
         try:
-            validate.validate_sg_url(self.sg_url)
-            self.sg_session = shotgun_api3.Shotgun(
-                self.sg_url,
-                script_name=self.sg_script_name,
-                api_key=self.sg_api_key
-            )
-            self.sg_session.connect()
-        except Exception as e:
+            self.sg_session = self.config.create_sg_session()
+        except Exception:
             self.log.error("Unable to connect to Shotgrid Instance:")
-            raise e
+            raise
 
         self.sg_current_api_user = self.sg_session.find_one(
             "ApiUser",
             [["firstname", "is", self.sg_script_name]]
         )
+
+        self.last_event_id = None
+        # Flow event that failed to dispatch, and how many times in a row.
+        self._failed_event_id = None
+        self._failed_event_attempts = 0
 
         signal.signal(signal.SIGINT, self._signal_teardown_handler)
         signal.signal(signal.SIGTERM, self._signal_teardown_handler)
@@ -264,7 +222,8 @@ class ShotgridListener:
         """Find the Event ID for the last SG processed event.
 
         First attempt to find it via AYON, if none is found we get the last
-        matching event from Shotgrid.
+        matching event from Shotgrid. Without any matching event, start from
+        the latest event on the Flow site, so old history is not leeched.
 
         Returns:
             last_event_id (int): The last known Event id.
@@ -292,34 +251,44 @@ class ShotgridListener:
                     "'shotgrid.proc' children) in AYON, then restart "
                     "the leecher."
                 )
-        else:
+            return last_event_id
+
+        for filters in (sg_filters, []):
             last_event = self.sg_session.find_one(
                 "EventLogEntry",
-                filters=sg_filters,
-                fields=["id", "project"],
+                filters=filters,
+                fields=["id"],
                 order=[{"column": "id", "direction": "desc"}],
             )
             if last_event:
-                last_event_id = last_event["id"]
-
-        return last_event_id
-
+                return last_event["id"]
+        return 0
 
     @staticmethod
     def _get_syncing_projects():
         """Get shotgrid project IDs defined from current AYON projects.
         """
-        all_ay_projects = ayon_api.get_projects()
-        syncing_sg_ids = []
-
-        for ay_project in all_ay_projects:
+        syncing_sg_ids = set()
+        for ay_project in ayon_api.get_projects(fields={"name", "attrib"}):
             syncing_id = ay_project["attrib"].get(SHOTGRID_ID_ATTRIB)
-            if not syncing_id:
-                continue
-            syncing_sg_ids.append(syncing_id)
+            if syncing_id:
+                syncing_sg_ids.add(str(syncing_id))
 
         return syncing_sg_ids
 
+    def _get_syncing_sg_projects(self):
+        """Flow projects with "AYON Auto Sync" enabled that exist in AYON."""
+        sg_projects = self.sg_session.find(
+            "Project",
+            filters=[["sg_ayon_auto_sync", "is", True]],
+            fields=["name", self.sg_project_code_field],
+        )
+        ayon_sg_ids = self._get_syncing_projects()
+        return [
+            sg_project
+            for sg_project in sg_projects
+            if str(sg_project["id"]) in ayon_sg_ids
+        ]
 
     def start_listening(self):
         """Main loop querying the Shotgrid database for new events
@@ -329,105 +298,156 @@ class ShotgridListener:
 
         We try to continue from the last Event processed by the leecher, if
         none is found we start at the moment in time.
+
+        Errors (Flow or AYON unreachable) are logged and the iteration is
+        retried with an increasing delay, the service keeps running.
         """
         self.log.info("Start listening for Shotgrid Events...")
 
-        last_event_id = None
-
+        backoff = ErrorBackoff()
         while True:
-
-            # Ensure we only fetch the event from the syncing projects.
-            # - project has to exists in Flow instance and AYON server
-            # - sg_project in Flow must define sg_ayon_auto_sync field
-            sg_projects = self.sg_session.find(
-                "Project", filters=[["sg_ayon_auto_sync", "is", True]]
-            )
-            ayon_sg_ids = self._get_syncing_projects()  # project set in AYON server
-            sg_projects = [proj for proj in sg_projects if str(proj["id"]) in ayon_sg_ids]
-            sg_filters = self._build_shotgrid_filters(sg_projects)
-
-            self.log.debug(f"Last Event ID: {last_event_id}")
-
-            if not sg_filters:
-                self.log.debug(
-                    f"Leecher waiting {self.shotgrid_polling_frequency} "
-                    "seconds. No projects with AYON Auto Sync found."
+            try:
+                found_events = self._leech_events()
+            except Exception:
+                self.log.error(
+                    "Unable to leech Flow events, retrying in "
+                    f"{backoff.delay:.0f} seconds.",
+                    exc_info=True,
                 )
-                time.sleep(self.shotgrid_polling_frequency)
+                backoff.wait()
                 continue
 
-            if last_event_id is None:
-                last_event_id = self._get_last_event_processed(sg_filters)
-
-            sg_filters.append(["id", "greater_than", last_event_id])
-
-            self.log.debug(f"Shotgrid filters: {sg_filters}")
-
-            try:
-                events = self.sg_session.find(
-                    "EventLogEntry",
-                    sg_filters,
-                    SG_EVENT_QUERY_FIELDS,
-                    order=[{"column": "id", "direction": "asc"}],
-                    limit=50,
+            backoff.reset()
+            if not found_events:
+                self.log.debug(
+                    "Leecher waiting "
+                    f"{self.shotgrid_polling_frequency} seconds..."
                 )
-                if not events:
-                    self.log.debug(
-                        f"Leecher waiting {self.shotgrid_polling_frequency} seconds..."
-                    )
-                    time.sleep(self.shotgrid_polling_frequency)
-                    continue
+                time.sleep(self.shotgrid_polling_frequency)
 
-                self.log.debug(f"Found {len(events)} events in Shotgrid.")
+    def _leech_events(self) -> bool:
+        """Query new Flow events and dispatch them to AYON.
 
-                sg_projects_by_id = {
-                    sg_project["id"]: sg_project
-                    for sg_project in sg_projects
-                }
-                supported_event_types = []
-                if events:
-                    supported_event_types = self._get_supported_event_types()
+        The last event id only moves past an event once it was dispatched or
+        deliberately ignored, so an AYON outage does not lose Flow changes.
 
-                for event in events:
-                    if not event:
-                        continue
+        Returns:
+            bool: Whether any Flow events were found.
+        """
+        # Ensure we only fetch the event from the syncing projects.
+        # - project has to exists in Flow instance and AYON server
+        # - sg_project in Flow must define sg_ayon_auto_sync field
+        sg_projects = self._get_syncing_sg_projects()
+        sg_filters = self._build_shotgrid_filters(sg_projects)
+        if not sg_filters:
+            self.log.debug("No projects with AYON Auto Sync found.")
+            return False
 
-                    ignore_event = True
-                    last_event_id = event["id"]
+        if self.last_event_id is None:
+            self.last_event_id = self._get_last_event_processed(sg_filters)
 
-                    if (
-                        event["event_type"].endswith("_Change")
-                        and (
-                            event["attribute_name"].replace("sg_", "")
-                            not in self.custom_sg_attribs
-                        )
-                    ):
-                        # events related to custom attributes changes
-                        # check if event was caused by api user
-                        ignore_event = self._is_api_user_event(event)
+        self.log.debug(f"Last Event ID: {self.last_event_id}")
+        sg_filters.append(["id", "greater_than", self.last_event_id])
+        self.log.debug(f"Shotgrid filters: {sg_filters}")
 
-                        if not ignore_event:
-                            # check meta if in_create is True and ignore
-                            # those events as they are not useful for us
-                            # we are interested only in changes in entities
-                            # not in creation events
-                            ignore_event = event.get("meta", {}).get(
-                                "in_create")
+        events = self.sg_session.find(
+            "EventLogEntry",
+            sg_filters,
+            SG_EVENT_QUERY_FIELDS,
+            order=[{"column": "id", "direction": "asc"}],
+            limit=50,
+        )
+        if not events:
+            return False
 
-                    elif event["event_type"] in supported_event_types:
-                        # events related to changes in entities we track
-                        # check if event was caused by api user
-                        ignore_event = self._is_api_user_event(event)
+        self.log.debug(f"Found {len(events)} events in Shotgrid.")
 
-                    if ignore_event:
-                        self.log.info(f"Ignoring event: {event['id']}")
-                        self.log.debug(f"event payload: {pformat(event)}")
-                        continue
+        sg_projects_by_id = {
+            sg_project["id"]: sg_project
+            for sg_project in sg_projects
+        }
+        supported_event_types = self._get_supported_event_types()
 
-                    self.send_shotgrid_event_to_ayon(event, sg_projects_by_id)
+        for event in events:
+            if not event:
+                continue
 
-            except Exception:
-                self.log.error(traceback.format_exc())
+            if self._should_ignore_event(event, supported_event_types):
+                self.log.info(f"Ignoring event: {event['id']}")
+                self.log.debug(f"event payload: {pformat(event)}")
+            else:
+                self._dispatch_event(event, sg_projects_by_id)
+
+            self.last_event_id = event["id"]
+
+        return True
+
+    def _should_ignore_event(self, event, supported_event_types) -> bool:
+        """Whether a Flow event is not worth sending to AYON."""
+        attribute_name = event.get("attribute_name") or ""
+        if (
+            event["event_type"].endswith("_Change")
+            and attribute_name.replace("sg_", "") not in self.custom_sg_attribs
+        ):
+            # events related to custom attributes changes
+            # check if event was caused by api user
+            if self._is_api_user_event(event):
+                return True
+
+            # check meta if in_create is True and ignore
+            # those events as they are not useful for us
+            # we are interested only in changes in entities
+            # not in creation events
+            return bool((event.get("meta") or {}).get("in_create"))
+
+        if event["event_type"] in supported_event_types:
+            # events related to changes in entities we track
+            # check if event was caused by api user
+            return self._is_api_user_event(event)
+
+        return True
+
+    def _dispatch_event(self, event, sg_projects_by_id):
+        """Send one Flow event to AYON.
+
+        Raises:
+            Exception: When dispatching failed and should be retried. After
+                MAX_DISPATCH_ATTEMPTS failures of the same event it is
+                logged and skipped instead, so it cannot stall the leecher.
+        """
+        try:
+            self.send_shotgrid_event_to_ayon(event, sg_projects_by_id)
+
+        except ayon_api.exceptions.HTTPRequestError as exc:
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) == 409:
+                self.log.debug(
+                    f"Flow event {event['id']} is already in AYON."
+                )
+                return
+            self._handle_dispatch_error(event)
+
+        except Exception:
+            self._handle_dispatch_error(event)
+
+        self._failed_event_id = None
+        self._failed_event_attempts = 0
+
+    def _handle_dispatch_error(self, event):
+        if self._failed_event_id == event["id"]:
+            self._failed_event_attempts += 1
+        else:
+            self._failed_event_id = event["id"]
+            self._failed_event_attempts = 1
+
+        if self._failed_event_attempts < MAX_DISPATCH_ATTEMPTS:
+            raise
+
+        self.log.error(
+            f"Skipping Flow event {event['id']} after "
+            f"{self._failed_event_attempts} failed attempts.",
+            exc_info=True,
+        )
 
     def _is_api_user_event(self, event: dict[str, Any]) -> bool:
         """Check if the event was caused by our API user.
@@ -440,66 +460,80 @@ class ShotgridListener:
         """
         # Ignore events that are coming from ourselves.
         # Other ApiUser generated events are OK.
+        user = event.get("user") or {}
         if (
-            event.get("user", {}).get("type") == "ApiUser"
-            and event.get("user", {}).get("id") == self.sg_current_api_user["id"]
+            self.sg_current_api_user
+            and user.get("type") == "ApiUser"
+            and user.get("id") == self.sg_current_api_user["id"]
         ):
             self.log.debug(
                 "Ignore event from the AYON<->SG service ApiUser. "
             )
             return True
+        return False
+
+    def _get_reply_project(self, reply_id) -> dict[str, Any]:
+        """Replies have no project, it comes from their parent Note."""
+        reply = self.sg_session.find_one(
+            "Reply", [["id", "is", reply_id]], ["entity"]
+        )
+        note_ref = (reply or {}).get("entity") or {}
+        if not note_ref.get("id"):
+            return {}
+
+        note = self.sg_session.find_one(
+            "Note", [["id", "is", note_ref["id"]]], ["project"]
+        )
+        return (note or {}).get("project") or {}
 
     def send_shotgrid_event_to_ayon(
         self, payload: dict[str, Any], sg_projects_by_id: dict[str, Any]
     ):
         """Send the Shotgrid event as an AYON event.
 
+        Events of projects that are not synced (a Reply on a Note of another
+        project, an entity removed meanwhile) are skipped.
+
         Args:
             payload (dict): The Event data.
+            sg_projects_by_id (dict): Synced Flow projects by id.
         """
         payload_id = payload["id"]
         payload_type = payload["event_type"]
-        description = f"Leeched '{payload_type}' event  with ID '{payload_id}'"
-        user_name = payload.get("user", {}).get("name", "Undefined")
+        user_name = (payload.get("user") or {}).get("name") or "Undefined"
+        description = (
+            f"Leeched '{payload_type}' event  with ID '{payload_id}' "
+            f"by '{user_name}'"
+        )
 
-        if user_name:
-            description = (
-                f"Leeched '{payload_type}' event  with ID '{payload_id}' "
-                f"by '{user_name}'"
+        payload_meta = payload.get("meta") or {}
+        self.log.debug(f"{payload_meta = }")
+        entity_type = payload_meta.get("entity_type")
+        if entity_type == "Project":
+            project = payload.get("entity") or {}
+        elif entity_type == "Reply":
+            if payload_meta.get("attribute_name") == "retirement_date":
+                self.log.warning(
+                    "Deleting Replies in AYON is not yet supported.")
+                return
+            project = self._get_reply_project(payload_meta.get("entity_id"))
+        else:
+            project = payload.get("project") or {}
+
+        sg_project = sg_projects_by_id.get(project.get("id"))
+        if not sg_project:
+            self.log.debug(
+                f"Ignoring event {payload_id}, its project "
+                f"{project.get('id')} is not synced with AYON."
             )
+            return
+
+        project_name = project.get("name") or sg_project.get("name")
 
         # fix non serializable datetime
-        payload["created_at"] = payload["created_at"].isoformat()
+        if not isinstance(payload["created_at"], str):
+            payload["created_at"] = payload["created_at"].isoformat()
 
-        payload_meta = payload.get("meta", {})
-        self.log.debug(f"{payload_meta = }")
-        if payload_meta.get("entity_type", "Undefined") == "Project":
-            project_name = payload.get("entity", {}).get("name", "Undefined")
-            project_id = payload.get("entity", {}).get("id", "Undefined")
-        elif payload_meta.get("entity_type", "Undefined") == "Reply":
-            if payload_meta.get("attribute_name") == "retirement_date":
-                self.log.warning("Deleting Replies in AYON is not yet supported.")
-                return
-            reply_id = payload_meta.get("entity_id")
-            reply = self.sg_session.find_one(
-                "Reply",
-                [["id", "is", reply_id]],
-                ["entity"]
-            )
-            schema = self.sg_session.schema_field_read("Note")
-            note = self.sg_session.find_one(
-                "Note",
-                [["id", "is", reply.get("entity", {}).get("id")]],
-                list(schema.keys())
-            )
-            self.log.debug(f"{note = }")
-            project_id = note.get("project", {}).get("id", None)
-            project_name = note.get("project", {}).get("name", None)
-        else:
-            project_name = payload.get("project", {}).get("name", "Undefined")
-            project_id = payload.get("project", {}).get("id", "Undefined")
-
-        sg_project = sg_projects_by_id[project_id]
         new_event_hash = get_event_hash("shotgrid.event", payload["id"])
 
         ayon_api.dispatch_event(

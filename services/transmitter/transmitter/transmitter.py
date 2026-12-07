@@ -7,7 +7,7 @@ two are `created`, `renamed` or `deleted`.
 """
 import sys
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import timedelta
 import socket
 import traceback
 
@@ -24,6 +24,18 @@ from constants import (
 )
 
 from utils import get_logger
+from service_base import (
+    ErrorBackoff,
+    ServiceConfig,
+    get_custom_attribs_map,
+    get_custom_attribs_types,
+    set_event_failed,
+)
+
+
+# Cached project hubs are rebuilt after this many seconds, so changes in
+# project settings and in the Flow project are picked up.
+HUB_CACHE_TTL = 300
 
 
 class ShotgridTransmitter:
@@ -42,56 +54,18 @@ class ShotgridTransmitter:
         """
         self.log.info("Initializing the Shotgrid Transmitter.")
 
+        # project name -> (hub, time it was created)
         self._cached_hubs = {}
         try:
-            ayon_api.init_service()
-            settings = ayon_api.get_service_addon_settings()
-            service_settings = settings["service_settings"]
-
-            self.sg_url = settings["shotgrid_server"]
-            self.sg_project_code_field = settings[
-                "shotgrid_project_code_field"]
-
-            # get server op related ShotGrid script api properties
-            shotgrid_secret = ayon_api.get_secret(
-                service_settings["script_key"])
-
-            if isinstance(shotgrid_secret, list):
-                raise ValueError(
-                    "Shotgrid API Key not found. Make sure to set it in the "
-                    "Addon System settings. "
-                    "`ayon+settings://shotgrid/service_settings/script_key`"
-                )
-
-            self.sg_api_key = shotgrid_secret.get("value")
-            if not self.sg_api_key:
-                raise ValueError(
-                    "Shotgrid API Key not found. Make sure to set it in the "
-                    "Addon System settings."
-                )
-
-            self.sg_script_name = service_settings["script_name"]
-            if not self.sg_script_name:
-                raise ValueError(
-                    "Shotgrid Script Name not found. Make sure to set it in "
-                    "the Addon System settings."
-                )
-
-            # SSL validation
-            if settings.get("shotgrid_no_ssl_validation", False):
-                shotgun_api3.NO_SSL_VALIDATION = True
-                self.log.info("SSL validation is disabled.")
-
-            try:
-                self.sg_polling_frequency = int(
-                    service_settings["polling_frequency"]
-                )
-            except Exception:
-                self.sg_polling_frequency = 10
-
-        except Exception as e:
+            self.config = ServiceConfig.from_server()
+        except Exception:
             self.log.error("Unable to get Addon settings from the server.")
-            raise e
+            raise
+
+        self.sg_url = self.config.sg_url
+        self.sg_project_code_field = self.config.sg_project_code_field
+        self.sg_script_name = self.config.sg_script_name
+        self.sg_polling_frequency = self.config.polling_frequency
 
     def get_sg_connection(self):
         """Ensure we can talk to AYON and Shotgrid.
@@ -102,21 +76,18 @@ class ShotgridTransmitter:
 
         if self._sg is None:
             try:
-                self._sg = shotgun_api3.Shotgun(
-                    self.sg_url,
-                    script_name=self.sg_script_name,
-                    api_key=self.sg_api_key,
-                )
-            except Exception as e:
+                self._sg = self.config.create_sg_session()
+            except Exception:
                 self.log.error("Unable to create Shotgrid Session.")
-                raise e
+                raise
+            return self._sg
 
         try:
             self._sg.connect()
 
-        except Exception as e:
+        except Exception:
             self.log.error("Unable to connect to Shotgrid.")
-            raise e
+            raise
 
         return self._sg
 
@@ -152,15 +123,25 @@ class ShotgridTransmitter:
             "flow.version.mediapath"
         ]
 
-        last_comments_sync = datetime.min.replace(tzinfo=timezone.utc)
+        backoff = ErrorBackoff()
+        last_comments_sync = None
         while True:
-            try:
-                # Run comments sync
-                now_time = arrow.utcnow()
-                sec_diff = (now_time - last_comments_sync).total_seconds()
-                if sec_diff > COMMENTS_SYNC_INTERVAL:
+            now = time.monotonic()
+            if (
+                last_comments_sync is None
+                or now - last_comments_sync > COMMENTS_SYNC_INTERVAL
+            ):
+                last_comments_sync = now
+                try:
                     self._sync_comments()
+                except Exception:
+                    self.log.error(
+                        "Unable to sync comments to Shotgrid.", exc_info=True
+                    )
 
+            event = None
+            project_name = None
+            try:
                 # enrolling only events which were not created by any
                 # of service users so loopback is avoided
                 event = ayon_api.enroll_event_job(
@@ -176,6 +157,7 @@ class ShotgridTransmitter:
                 )
 
                 if not event:
+                    backoff.reset()
                     time.sleep(self.sg_polling_frequency)
                     continue
 
@@ -209,18 +191,22 @@ class ShotgridTransmitter:
                     project_name=project_name,
                     status="finished"
                 )
+                backoff.reset()
+
             except Exception:
                 self.log.error(
-                    "Error processing event", exc_info=True)
-
-                ayon_api.update_event(
-                    event["id"],
-                    project_name=project_name,
-                    status="failed",
-                    payload={
-                        "message": traceback.format_exc(),
-                    },
+                    "Error processing event, retrying in "
+                    f"{backoff.delay:.0f} seconds.",
+                    exc_info=True,
                 )
+                if event:
+                    set_event_failed(
+                        event["id"],
+                        "An error occurred while processing the event.",
+                        traceback.format_exc(),
+                        project_name=project_name,
+                    )
+                backoff.wait()
 
     def _get_sync_project_names(self):
         """Get project names that are enabled for SG sync."""
@@ -234,40 +220,41 @@ class ShotgridTransmitter:
         return project_names
 
     def _get_hub(self, project_name):
-        hub = self._cached_hubs.get(project_name)
+        """Get the hub of a project, with fresh AYON entities.
 
-        if not hub:
-            ay_project = ayon_api.get_project(project_name)
-            project_code = ay_project["code"]
+        Hubs are cached for HUB_CACHE_TTL seconds. Their AYON entities are
+        reset on every call, so each event sees the current state of AYON
+        (a cached entity would carry a name from before a rename).
+        """
+        hub, created = self._cached_hubs.get(project_name, (None, 0))
+        if hub is not None and time.monotonic() - created < HUB_CACHE_TTL:
+            hub.reset_entity_hub()
+            return hub
 
-            settings = ayon_api.get_service_addon_settings(project_name)
-            sett_custom_attribs_map = (settings["compatibility_settings"]
-                                               ["custom_attribs_map"])
-            custom_attribs_map = (
-                self._prepare_custom_attribs_map(sett_custom_attribs_map)
-            )
-            custom_attribs_types = (
-                self._prepare_custom_attribs_types(sett_custom_attribs_map)
-            )
-            sg_enabled_entities = (
-                settings["compatibility_settings"]["shotgrid_enabled_entities"]
-            )
+        ay_project = ayon_api.get_project(project_name)
+        project_code = ay_project["code"]
 
-            hub = AyonShotgridHub(
-                self.get_sg_connection(),
-                project_name,
-                project_code,
-                sg_project_code_field=self.sg_project_code_field,
-                custom_attribs_map=custom_attribs_map,
-                custom_attribs_types=custom_attribs_types,
-                sg_enabled_entities=sg_enabled_entities,
-            )
+        settings = ayon_api.get_service_addon_settings(project_name)
+        hub = AyonShotgridHub(
+            self.get_sg_connection(),
+            project_name,
+            project_code,
+            sg_project_code_field=self.sg_project_code_field,
+            custom_attribs_map=get_custom_attribs_map(settings),
+            custom_attribs_types=get_custom_attribs_types(settings),
+            sg_enabled_entities=(
+                settings["compatibility_settings"]
+                ["shotgrid_enabled_entities"]
+            ),
+        )
 
-            # Do not cache the hub object
-            # if the SG project does not exist (yet?).
-            # This is to force refresh on next event.
-            if hub.sg_project is not None:
-                self._cached_hubs[project_name] = hub
+        # Do not cache the hub object
+        # if the SG project does not exist (yet?).
+        # This is to force refresh on next event.
+        if hub.sg_project is not None:
+            self._cached_hubs[project_name] = (hub, time.monotonic())
+        else:
+            self._cached_hubs.pop(project_name, None)
 
         return hub
 
@@ -290,7 +277,7 @@ class ShotgridTransmitter:
                 last_finished_event["createdAt"]
             ).to("local")
             delta = now - created_at
-            if delta.seconds < COMMENTS_SYNC_INTERVAL:
+            if delta.total_seconds() < COMMENTS_SYNC_INTERVAL:
                 return
             activities_after_date = created_at
 
@@ -312,22 +299,34 @@ class ShotgridTransmitter:
         else:
             event_id = response["id"]
 
-        try:
-            synced_comments = 0
-            for hub in hubs_for_comment_syncing:
+        synced_comments = 0
+        failed_projects = []
+        for hub in hubs_for_comment_syncing:
+            # One project failing (Flow project removed, permissions...)
+            # must not stop comment sync for the other projects.
+            try:
                 synced_comments += hub.sync_comments(activities_after_date)
-            success = True
-        except Exception:
-            success = False
-            self.log.warning("Failed to sync comments.", exc_info=True)
+            except Exception:
+                failed_projects.append(hub.project_name)
+                self.log.warning(
+                    f"Failed to sync comments of project {hub.project_name}.",
+                    exc_info=True,
+                )
 
-        finally:
-            ayon_api.update_event(
-                event_id,
-                description="Synchronized comments from AYON to SG.",
-                status="finished" if success else "failed",
-                payload={"synced_comments": synced_comments},
+        if failed_projects:
+            description = (
+                "Failed to synchronize comments from AYON to SG for "
+                f"projects: {', '.join(failed_projects)}."
             )
+        else:
+            description = "Synchronized comments from AYON to SG."
+
+        ayon_api.update_event(
+            event_id,
+            description=description,
+            status="failed" if failed_projects else "finished",
+            payload={"synced_comments": synced_comments},
+        )
 
     def _hubs_for_comment_syncing(self) -> list[AyonShotgridHub]:
         """Checks which projects has Notes sync enabled"""
@@ -353,7 +352,7 @@ class ShotgridTransmitter:
         for event in in_progress_events:
             created_at = arrow.get(event["createdAt"]).to("local")
             delta = now - created_at
-            if delta.seconds < COMMENTS_SYNC_TIMEOUT:
+            if delta.total_seconds() < COMMENTS_SYNC_TIMEOUT:
                 any_in_progress = True
             else:
                 ayon_api.update_event(
@@ -373,35 +372,6 @@ class ShotgridTransmitter:
         for event in finished_events:
             return event
         return None
-
-    def _prepare_custom_attribs_map(
-        self,
-        custom_attribs_map: dict[str, str]
-    ) -> dict[str, str]:
-        """Returns dict of synced AYON attributes to SG attribute."""
-        custom_attribs = {
-            attr["ayon"]: attr["sg"]
-            for attr in custom_attribs_map
-            if attr["sg"]
-        }
-        custom_attribs.update({
-            "status": "status_list",
-            "tags": "tags",
-            "assignees": "task_assignees"
-        })
-
-        return custom_attribs
-
-    def _prepare_custom_attribs_types(
-        self,
-        custom_attribs_map: dict[str, str]
-    ) -> dict[str, tuple[str, str]]:
-        """Returns dict of tuples with data types of synced attributes."""
-        return {
-            attr["sg"]: (attr["type"], attr["scope"])
-            for attr in custom_attribs_map
-            if attr["sg"]
-        }
 
 
 def service_main():
