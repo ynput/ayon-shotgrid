@@ -403,3 +403,25 @@ def test_transmitter_hub_cache():
         trans._get_hub("test")
 
     assert hub_cls.call_count == 2
+
+
+def test_transmitter_expires_interrupted_comment_runs():
+    """ A comment sync run interrupted by a crash stays pending: a recent
+    one blocks a parallel run, an old one is marked failed. """
+    trans = make_transmitter()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    old = now - datetime.timedelta(hours=1)
+    with mock.patch.object(
+        transmitter.ayon_api,
+        "get_events",
+        return_value=[
+            {"id": "recent", "createdAt": now.isoformat()},
+            {"id": "old", "createdAt": old.isoformat()},
+        ],
+    ) as get_events, mock.patch.object(
+        transmitter.ayon_api, "update_event"
+    ) as update_event:
+        assert trans._cleanup_in_progress_comment_events()
+
+    assert "pending" in get_events.call_args.kwargs["statuses"]
+    update_event.assert_called_once_with("old", status="failed")

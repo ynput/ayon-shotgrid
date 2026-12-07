@@ -903,7 +903,9 @@ class AyonShotgridHub:
             ["id"],
         )
         if existing_note:
-            self._link_sg_note(activity, existing_note["id"])
+            # Its text may be older than the comment: record no text as
+            # synced, the next run compares it with the comment.
+            self._link_sg_note(activity, existing_note["id"], synced_body=None)
             return True
 
         note_links = self._get_note_links(entity_dict)
@@ -939,15 +941,21 @@ class AyonShotgridHub:
         self._link_sg_note(activity, result["id"])
         return True
 
-    def _link_sg_note(self, activity, sg_note_id):
+    def _link_sg_note(self, activity, sg_note_id, synced_body=...):
         """Link a comment to its new Note and upload the comment files.
 
         The link is recorded first and files once uploaded: a failed upload
         is retried on the next run instead of creating another Note.
+
+        Args:
+            synced_body (Optional[str]): Comment text the Note holds,
+                the current comment text by default.
         """
         activity_id = activity["activityId"]
         activity_data = activity["activityData"]
-        state = {"body": activity["body"], "files": {}}
+        if synced_body is ...:
+            synced_body = activity["body"]
+        state = {"body": synced_body, "files": {}}
         self._set_comment_synced_state(
             activity_id, activity_data, state, sg_note_id=sg_note_id)
 
@@ -963,7 +971,7 @@ class AyonShotgridHub:
                 self._set_comment_synced_state(
                     activity_id,
                     activity_data,
-                    {"body": activity["body"], "files": uploaded},
+                    {"body": synced_body, "files": uploaded},
                 )
 
     def _get_addressings_to(self, content, sg_user_id_by_user_name):

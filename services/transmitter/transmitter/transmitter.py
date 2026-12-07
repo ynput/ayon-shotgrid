@@ -360,9 +360,10 @@ class ShotgridTransmitter:
 
     def _cleanup_in_progress_comment_events(self) -> bool:
         """Clean stuck or hard failed synchronizations"""
+        # Runs are created pending, an interrupted run stays pending.
         in_progress_events = list(ayon_api.get_events(
             topics={SHOTGRID_COMMENTS_TOPIC},
-            statuses={"in_progress"},
+            statuses={"pending", "in_progress"},
             fields={"id", "createdAt"}
         ))
 

@@ -371,8 +371,31 @@ def test_note_created_before_failed_link(comment_hub):
     assert len(mg.find("Note", [])) == 1
     assert fake.activities[0]["activityData"]["sg_note_id"] == note["id"]
 
+    # The Note already has the text: nothing is pushed, the state is set.
     synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
     assert (synced, writes) == (0, [])
+
+    fake.updates.clear()
+    synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
+    assert (synced, writes, fake.updates) == (0, [], [])
+
+
+def test_note_created_before_failed_link_then_edited(comment_hub):
+    """ The comment was edited before the retry: the reused Note gets the
+    new text. """
+    hub, mg, sg_shot = comment_hub
+    note = mg.create("Note", {
+        "project": hub.sg_project,
+        "content": "please check",
+        constants.CUST_FIELD_CODE_ID: ACTIVITY_ID,
+    })
+    fake = FakeActivities([_comment("please check v2")])
+
+    _sync(hub, mg, fake, _folder(sg_shot))
+    synced, _ = _sync(hub, mg, fake, _folder(sg_shot))
+    assert synced == 1
+    note = mg.find_one("Note", [["id", "is", note["id"]]], ["content"])
+    assert note["content"] == "please check v2"
 
 
 def test_comment_on_unsynced_entity(comment_hub):
