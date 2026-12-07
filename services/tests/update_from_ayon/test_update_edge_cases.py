@@ -308,3 +308,14 @@ def test_custom_attribs_map_per_hub(mockgun_project):
     assert "fps" in hub_a.custom_attribs_map
     assert "fps" not in hub_b.custom_attribs_map
     assert hub_b.custom_attribs_map["status"] == "status_list"
+
+
+def test_hub_raises_when_ayon_unreachable(mockgun_project):
+    """ Only a missing project is "not found"; an outage must fail the event
+    so it is retried, not be reported as processed. """
+    mg, _ = mockgun_project
+    with mock.patch("ayon_shotgrid_hub.EntityHub") as entity_hub_cls:
+        type(entity_hub_cls.return_value).project_entity = mock.PropertyMock(
+            side_effect=ConnectionError("AYON is restarting"))
+        with pytest.raises(ConnectionError):
+            AyonShotgridHub(mg, "test_project", "test")
