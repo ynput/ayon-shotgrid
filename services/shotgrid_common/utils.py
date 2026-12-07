@@ -1930,11 +1930,21 @@ def _update_comment(
     prev_content = ayon_comment["body"]
 
     # A Note made from this comment holds its text with the mentions as
-    # plain names: the text did not change, keep the comment's mentions.
+    # plain names: the text did not change, keep the comment's mentions and
+    # only add users newly addressed in Shotgrid.
     if sg_note["content"] == MENTION_LINK_REGEX.sub(
         lambda match: match.group(1), prev_content
     ):
-        content = prev_content
+        mentioned = {
+            match.group(2)
+            for match in MENTION_LINK_REGEX.finditer(prev_content)
+        }
+        new_mentions = [
+            match.group(0)
+            for match in MENTION_LINK_REGEX.finditer(content)
+            if match.group(2) not in mentioned
+        ]
+        content = " ".join(new_mentions + [prev_content])
 
     # Compare comment origin (parent)
     prev_origin_id = ayon_comment["activityData"]["origin"]["id"]
@@ -1965,13 +1975,11 @@ def _update_comment(
 
     # AYON file id -> Shotgrid Attachment id (None when not certain)
     files = {}
-    unmatched = []
     # Files whose Attachment id is recorded keep it, or are dropped when
     # that Attachment was removed from the Note.
     for ay_atchmt in ay_atchmts:
         sg_atchmt_id = synced_files.get(ay_atchmt["id"])
         if sg_atchmt_id is None:
-            unmatched.append(ay_atchmt)
             continue
         sg_atchmt = next(
             (
@@ -1985,10 +1993,14 @@ def _update_comment(
             files[ay_atchmt["id"]] = sg_atchmt_id
             sg_atchmts.remove(sg_atchmt)
 
-    # Other files match by name. With several Attachments of that name the
-    # one it came from is not known: no id is recorded, so it is never
-    # removed from the Note by its id.
-    for ay_atchmt in unmatched:
+    # Other files match by name. A file recorded without an id stays
+    # without one, and with several Attachments of that name the one a file
+    # came from is not known: such files never get an id, so they are never
+    # removed from the Note by id.
+    for ay_atchmt in ay_atchmts:
+        file_id = ay_atchmt["id"]
+        if synced_files.get(file_id) is not None:
+            continue
         ay_atchmt_name = get_comment_file_name(ay_atchmt)
         same_name = [
             sg_atchmt
@@ -1997,9 +2009,8 @@ def _update_comment(
         ]
         if not same_name:
             continue
-        files[ay_atchmt["id"]] = (
-            same_name[0]["id"] if len(same_name) == 1 else None
-        )
+        known = file_id not in synced_files and len(same_name) == 1
+        files[file_id] = same_name[0]["id"] if known else None
         sg_atchmts.remove(same_name[0])
 
     # only new attachments are left, the existing ones were removed above

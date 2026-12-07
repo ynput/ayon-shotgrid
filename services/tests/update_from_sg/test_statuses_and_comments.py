@@ -292,3 +292,68 @@ def test_update_comment_from_own_note_keeps_mentions():
         )
 
     update.assert_not_called()
+
+
+def test_update_comment_unknown_attachment_stays_unknown():
+    """ A file recorded without an Attachment id does not take one by name
+    later, after the other same-named Attachment was claimed. """
+    parent = mock.MagicMock(id="folder_1")
+    comment = _ayon_comment(
+        "looks good",
+        [
+            {"id": "file_1", "filename": "x.png"},
+            {"id": "file_2", "filename": "x.png"},
+        ],
+    )
+    comment["activityData"]["sg_synced"] = {
+        "body": "looks good", "files": {"file_1": None, "file_2": 10}
+    }
+    sg_note = {
+        "id": 5,
+        "content": "looks good, edited",
+        "attachments": [
+            {"type": "Attachment", "id": 20, "name": "x.png"},
+            {"type": "Attachment", "id": 10, "name": "x.png"},
+        ],
+    }
+    with mock.patch.object(
+        utils, "_handle_attachment"
+    ) as handle_attachment, mock.patch.object(
+        utils.ayon_api, "update_activity"
+    ) as update:
+        utils._update_comment(
+            mock.MagicMock(),
+            "test_project",
+            parent,
+            "folder",
+            comment,
+            sg_note,
+            "looks good, edited",
+        )
+
+    handle_attachment.assert_not_called()
+    assert update.call_args.kwargs["data"]["sg_synced"]["files"] == {
+        "file_1": None, "file_2": 10
+    }
+
+
+def test_update_comment_from_own_note_adds_new_recipient():
+    """ A user added to the Note's recipients in Flow is mentioned in the
+    comment, the existing text and mentions stay. """
+    parent = mock.MagicMock(id="folder_1")
+    comment = _ayon_comment("[Bob](user:bob) please check", [])
+    sg_note = {"id": 5, "content": "Bob please check", "attachments": []}
+    with mock.patch.object(utils.ayon_api, "update_activity") as update:
+        utils._update_comment(
+            mock.MagicMock(),
+            "test_project",
+            parent,
+            "folder",
+            comment,
+            sg_note,
+            "[Bob Smith](user:bob) [Ann Lee](user:ann) Bob please check",
+        )
+
+    assert update.call_args.kwargs["body"] == (
+        "[Ann Lee](user:ann) [Bob](user:bob) please check"
+    )
