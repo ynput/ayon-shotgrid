@@ -168,3 +168,105 @@ def test_update_comment_records_attachment_ids():
     assert kwargs["data"]["sg_synced"]["files"] == {
         "file_1": 9, "file_2": 10
     }
+
+
+def test_update_comment_keeps_recorded_attachment_id():
+    """ A Flow-only Attachment with the same name, listed first, does not
+    take over the recorded Attachment of an AYON file. """
+    parent = mock.MagicMock(id="folder_1")
+    comment = _ayon_comment(
+        "looks good", [{"id": "file_1", "filename": "x.png"}])
+    comment["activityData"]["sg_synced"] = {
+        "body": "looks good", "files": {"file_1": 10}
+    }
+    sg_note = {
+        "id": 5,
+        "content": "looks good, new version",
+        "attachments": [
+            {"type": "Attachment", "id": 20, "name": "x.png"},
+            {"type": "Attachment", "id": 10, "name": "x.png"},
+        ],
+    }
+    with mock.patch.object(
+        utils, "_handle_attachment", return_value="file_2"
+    ) as handle_attachment, mock.patch.object(
+        utils.ayon_api, "update_activity"
+    ) as update:
+        utils._update_comment(
+            mock.MagicMock(),
+            "test_project",
+            parent,
+            "folder",
+            comment,
+            sg_note,
+            "looks good, new version",
+        )
+
+    # the Flow-only Attachment is the new file
+    assert handle_attachment.call_args.args[1]["id"] == 20
+    assert update.call_args.kwargs["data"]["sg_synced"]["files"] == {
+        "file_1": 10, "file_2": 20
+    }
+
+
+def test_update_comment_ambiguous_name_records_no_id():
+    """ Without a recorded id, a file matching several Attachments of the
+    same name gets no Attachment id. """
+    parent = mock.MagicMock(id="folder_1")
+    comment = _ayon_comment(
+        "looks good", [{"id": "file_1", "filename": "x.png"}])
+    sg_note = {
+        "id": 5,
+        "content": "looks good, new version",
+        "attachments": [
+            {"type": "Attachment", "id": 20, "name": "x.png"},
+            {"type": "Attachment", "id": 10, "name": "x.png"},
+        ],
+    }
+    with mock.patch.object(
+        utils, "_handle_attachment", return_value="file_2"
+    ), mock.patch.object(utils.ayon_api, "update_activity") as update:
+        utils._update_comment(
+            mock.MagicMock(),
+            "test_project",
+            parent,
+            "folder",
+            comment,
+            sg_note,
+            "looks good, new version",
+        )
+
+    files = update.call_args.kwargs["data"]["sg_synced"]["files"]
+    assert files["file_1"] is None
+
+
+def test_update_comment_recorded_attachment_removed():
+    """ A file whose recorded Attachment was removed in Flow is dropped,
+    not matched to another Attachment with the same name. """
+    parent = mock.MagicMock(id="folder_1")
+    comment = _ayon_comment(
+        "looks good", [{"id": "file_1", "filename": "x.png"}])
+    comment["activityData"]["sg_synced"] = {
+        "body": "looks good", "files": {"file_1": 10}
+    }
+    sg_note = {
+        "id": 5,
+        "content": "looks good",
+        "attachments": [{"type": "Attachment", "id": 20, "name": "x.png"}],
+    }
+    with mock.patch.object(
+        utils, "_handle_attachment", return_value="file_2"
+    ), mock.patch.object(utils.ayon_api, "update_activity") as update:
+        utils._update_comment(
+            mock.MagicMock(),
+            "test_project",
+            parent,
+            "folder",
+            comment,
+            sg_note,
+            "looks good",
+        )
+
+    kwargs = update.call_args.kwargs
+    assert kwargs["file_ids"] == ["file_2"]
+    assert kwargs["data"]["sg_synced"]["files"] == {"file_2": 20}

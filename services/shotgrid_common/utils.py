@@ -1954,17 +1954,46 @@ def _update_comment(
     activity_data = ayon_comment["activityData"]
     ay_atchmts = activity_data.get("files") or []
     sg_atchmts = list(sg_note.get("attachments") or [])
-    sg_atchmt_names = [atchmt["name"] for atchmt in sg_atchmts]
+    synced_files = (activity_data.get("sg_synced") or {}).get("files") or {}
 
-    # AYON file id -> Shotgrid Attachment id
+    # AYON file id -> Shotgrid Attachment id (None when not certain)
     files = {}
+    unmatched = []
+    # Files whose Attachment id is recorded keep it, or are dropped when
+    # that Attachment was removed from the Note.
     for ay_atchmt in ay_atchmts:
+        sg_atchmt_id = synced_files.get(ay_atchmt["id"])
+        if sg_atchmt_id is None:
+            unmatched.append(ay_atchmt)
+            continue
+        sg_atchmt = next(
+            (
+                sg_atchmt
+                for sg_atchmt in sg_atchmts
+                if sg_atchmt["id"] == sg_atchmt_id
+            ),
+            None
+        )
+        if sg_atchmt is not None:
+            files[ay_atchmt["id"]] = sg_atchmt_id
+            sg_atchmts.remove(sg_atchmt)
+
+    # Other files match by name. With several Attachments of that name the
+    # one it came from is not known: no id is recorded, so it is never
+    # removed from the Note by its id.
+    for ay_atchmt in unmatched:
         ay_atchmt_name = get_comment_file_name(ay_atchmt)
-        if ay_atchmt_name in sg_atchmt_names:
-            idx = sg_atchmt_names.index(ay_atchmt_name)
-            files[ay_atchmt["id"]] = sg_atchmts[idx]["id"]
-            del sg_atchmts[idx]
-            del sg_atchmt_names[idx]
+        same_name = [
+            sg_atchmt
+            for sg_atchmt in sg_atchmts
+            if sg_atchmt["name"] == ay_atchmt_name
+        ]
+        if not same_name:
+            continue
+        files[ay_atchmt["id"]] = (
+            same_name[0]["id"] if len(same_name) == 1 else None
+        )
+        sg_atchmts.remove(same_name[0])
 
     # only new attachments are left, the existing ones were removed above
     for sg_atchmt in sg_atchmts:
