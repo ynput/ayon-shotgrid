@@ -701,24 +701,32 @@ class AyonShotgridHub:
             )
             return False
 
-        current_state = get_comment_sync_state(
-            activity["body"], activity_data)
         synced_state = activity_data.get("sg_synced")
         if synced_state is None:
             # Linked before the sync state was recorded, take the current
             # comment as the synced one instead of guessing what changed.
             self._set_comment_synced_state(
-                activity_id, activity_data, current_state)
+                activity_id,
+                activity_data,
+                get_comment_sync_state(activity["body"], activity_data),
+            )
             return False
 
-        if synced_state == current_state:
+        current_file_ids = {
+            comment_file["id"]
+            for comment_file in activity_data.get("files") or []
+        }
+        if (
+            synced_state["body"] == activity["body"]
+            and set(synced_state["files"]) == current_file_ids
+        ):
             return False
 
         return self._update_sg_note(
             activity,
             sg_note,
-            current_state,
             synced_state,
+            current_file_ids,
             sg_user_id_by_user_name,
         )
 
@@ -726,8 +734,8 @@ class AyonShotgridHub:
         self,
         activity,
         sg_note,
-        current_state,
         synced_state,
+        current_file_ids,
         sg_user_id_by_user_name,
     ):
         """Push the changes of a comment since its last sync to its Note.
@@ -739,34 +747,33 @@ class AyonShotgridHub:
             bool: Whether Shotgrid was changed.
         """
         synced_body = synced_state["body"]
-        # file id -> file name
+        # AYON file id -> Shotgrid Attachment id (None when not known)
         synced_files = dict(synced_state["files"])
-        current_files = current_state["files"]
         changed = False
         try:
-            if current_state["body"] != synced_body:
+            if activity["body"] != synced_body:
                 _, content = self._get_addressings_to(
                     activity["body"], sg_user_id_by_user_name)
                 if sg_note["content"] != content:
                     self._sg.update(
                         "Note", sg_note["id"], {"content": content})
                     changed = True
-                synced_body = current_state["body"]
+                synced_body = activity["body"]
 
-            # Remove files removed from the comment in AYON since the last
-            # sync, never ones AYON did not have.
-            removed_ids = set(synced_files) - set(current_files)
-            removed_names = (
-                {synced_files[file_id] for file_id in removed_ids}
-                - set(current_files.values())
-            )
-            for sg_atchmt in sg_note.get("attachments") or []:
-                if sg_atchmt["name"] in removed_names:
-                    self._sg.delete("Attachment", sg_atchmt["id"])
+            # Remove the Attachments of files removed from the comment in
+            # AYON since the last sync, by their id: never an Attachment
+            # that only shares the file name.
+            note_attachment_ids = {
+                sg_atchmt["id"]
+                for sg_atchmt in sg_note.get("attachments") or []
+            }
+            for file_id in set(synced_files) - current_file_ids:
+                sg_attachment_id = synced_files[file_id]
+                if sg_attachment_id in note_attachment_ids:
+                    self._sg.delete("Attachment", sg_attachment_id)
                     changed = True
                     self.log.info(
-                        f"Deleted attachment {sg_atchmt['name']} from SG.")
-            for file_id in removed_ids:
+                        f"Deleted attachment {sg_attachment_id} from SG.")
                 synced_files.pop(file_id)
 
             added_files = [
@@ -791,8 +798,9 @@ class AyonShotgridHub:
         Args:
             sg_note_id (int): The Note id.
             comment_files (list[dict]): Files of the AYON comment.
-            uploaded (dict[str, str]): Gets the id and name of each uploaded
-                file, also when a later upload fails.
+            uploaded (dict[str, int]): Gets the AYON file id and Shotgrid
+                Attachment id of each uploaded file, also when a later
+                upload fails.
         """
         with tempfile.TemporaryDirectory() as tmp_dir:
             for comment_file in comment_files:
@@ -803,8 +811,8 @@ class AyonShotgridHub:
                 tmp_file = os.path.join(file_dir, filename)
                 ayon_api.download_project_file(
                     self.project_name, comment_file["id"], tmp_file)
-                self._sg.upload("Note", sg_note_id, tmp_file)
-                uploaded[comment_file["id"]] = filename
+                uploaded[comment_file["id"]] = self._sg.upload(
+                    "Note", sg_note_id, tmp_file)
                 self.log.info(f"Uploaded AYON attachment {filename} to SG.")
 
     def _set_comment_synced_state(

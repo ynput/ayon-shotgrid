@@ -213,8 +213,9 @@ def test_comment_from_reply_skipped(comment_hub):
 
 
 def test_removed_attachment_only(comment_hub):
-    """ Only files removed in AYON are removed from the Note, not files
-    AYON never had (a failed download). """
+    """ Only the Attachment of a file removed in AYON is removed from the
+    Note: not files AYON never had (a failed download), not a Flow-only
+    Attachment with the same name. """
     hub, mg, sg_shot = comment_hub
     note = mg.create("Note", {
         "project": hub.sg_project,
@@ -225,13 +226,14 @@ def test_removed_attachment_only(comment_hub):
         {"type": "Attachment", "id": 1, "name": "a.png"},
         {"type": "Attachment", "id": 2, "name": "b.png"},
         {"type": "Attachment", "id": 3, "name": "never_in_ayon.png"},
+        {"type": "Attachment", "id": 4, "name": "b.png"},
     ]
     fake = FakeActivities([_comment("see files", {
         "sg_note_id": note["id"],
         "files": [{"id": "file_a", "filename": "a.png"}],
         "sg_synced": {
             "body": "see files",
-            "files": {"file_a": "a.png", "file_b": "b.png"},
+            "files": {"file_a": 1, "file_b": 2},
         },
     })])
 
@@ -324,6 +326,7 @@ def test_failed_upload_retried(comment_hub, tmp_path):
             stream.write(file_id)
 
     uploads = []
+    attachment_ids = {"file_a": 101, "file_b": 102}
 
     def upload(entity_type, entity_id, path, **kwargs):
         with open(path) as stream:
@@ -332,6 +335,7 @@ def test_failed_upload_retried(comment_hub, tmp_path):
             uploads.append("failed")
             raise ConnectionError("Flow upload failed")
         uploads.append(file_id)
+        return attachment_ids[file_id]
 
     with mock.patch(
         "ayon_api.download_project_file", side_effect=download
@@ -339,7 +343,7 @@ def test_failed_upload_retried(comment_hub, tmp_path):
         with pytest.raises(RuntimeError):
             _sync(hub, mg, fake, _folder(sg_shot))
         assert fake.activities[0]["activityData"]["sg_synced"] == {
-            "body": "see files", "files": {"file_a": "preview.png"}
+            "body": "see files", "files": {"file_a": 101}
         }
 
         synced, _ = _sync(hub, mg, fake, _folder(sg_shot))
@@ -351,7 +355,7 @@ def test_failed_upload_retried(comment_hub, tmp_path):
     assert uploads == ["file_a", "failed", "file_b"]
     assert len(mg.find("Note", [])) == 1
     assert fake.activities[0]["activityData"]["sg_synced"]["files"] == {
-        "file_a": "preview.png", "file_b": "preview.png"
+        "file_a": 101, "file_b": 102
     }
 
 

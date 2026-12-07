@@ -97,21 +97,25 @@ def get_comment_sync_state(body: str, activity_data: dict) -> dict:
     """The comment content compared between syncs with Shotgrid.
 
     Stored as `sg_synced` in the comment data after each sync, in either
-    direction. A comment whose state still matches was not changed in AYON
-    since, so nothing is pushed back (a pushed Note would otherwise be
-    pushed again on every sync).
+    direction. A comment whose text and files still match was not changed
+    in AYON since, so nothing is pushed back (a pushed Note would otherwise
+    be pushed again on every sync).
+
+    The files map each AYON file id to its Shotgrid Attachment id, recorded
+    where the sync knows it. Here it is not known (None), and Attachments
+    with an unknown id are never removed from Shotgrid.
 
     Args:
         body (str): The comment text.
         activity_data (dict): The comment data, holding its files.
 
     Returns:
-        dict: The comment text and its files, file id to file name.
+        dict: The comment text and its files.
     """
     return {
         "body": body,
         "files": {
-            comment_file["id"]: get_comment_file_name(comment_file)
+            comment_file["id"]: None
             for comment_file in activity_data.get("files") or []
         },
     }
@@ -1952,20 +1956,20 @@ def _update_comment(
     sg_atchmts = list(sg_note.get("attachments") or [])
     sg_atchmt_names = [atchmt["name"] for atchmt in sg_atchmts]
 
-    # file id -> file name
+    # AYON file id -> Shotgrid Attachment id
     files = {}
     for ay_atchmt in ay_atchmts:
         ay_atchmt_name = get_comment_file_name(ay_atchmt)
         if ay_atchmt_name in sg_atchmt_names:
-            files[ay_atchmt["id"]] = ay_atchmt_name
             idx = sg_atchmt_names.index(ay_atchmt_name)
+            files[ay_atchmt["id"]] = sg_atchmts[idx]["id"]
             del sg_atchmts[idx]
             del sg_atchmt_names[idx]
 
     # only new attachments are left, the existing ones were removed above
     for sg_atchmt in sg_atchmts:
         if atch_id := _handle_attachment(sg_session, sg_atchmt, project_name):
-            files[atch_id] = sg_atchmt["name"]
+            files[atch_id] = sg_atchmt["id"]
 
     files_changed = (
         sorted(files) != sorted(ay_atchmt["id"] for ay_atchmt in ay_atchmts)
@@ -2148,12 +2152,12 @@ def _add_comment(
 ):
     con = ayon_api.get_server_api_connection()
     with con.as_username(ayon_username):
-        # file id -> file name
+        # AYON file id -> Shotgrid Attachment id
         files = {}
         if sg_note_atchmts := sg_note.get("attachments"):
             for atch in sg_note_atchmts:
                 if atch_id := _handle_attachment(sg_session, atch, project_name):
-                    files[atch_id] = atch["name"]
+                    files[atch_id] = atch["id"]
         attachment_ids = list(files)
 
         data = {

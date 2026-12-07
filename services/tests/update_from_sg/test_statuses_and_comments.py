@@ -134,3 +134,37 @@ def test_update_comment_from_note_keeps_mentions():
             "files": {},
         }
     }
+
+
+def test_update_comment_records_attachment_ids():
+    """ The sync state keeps the Flow Attachment id of each AYON file, so
+    the transmitter can later remove exactly that Attachment. """
+    parent = mock.MagicMock(id="folder_1")
+    comment = _ayon_comment(
+        "looks good", [{"id": "file_1", "filename": "a.png"}])
+    sg_note = {
+        "id": 5,
+        "content": "looks good",
+        "attachments": [
+            {"type": "Attachment", "id": 9, "name": "a.png"},
+            {"type": "Attachment", "id": 10, "name": "b.png"},
+        ],
+    }
+    with mock.patch.object(
+        utils, "_handle_attachment", return_value="file_2"
+    ), mock.patch.object(utils.ayon_api, "update_activity") as update:
+        utils._update_comment(
+            mock.MagicMock(),
+            "test_project",
+            parent,
+            "folder",
+            comment,
+            sg_note,
+            "looks good",
+        )
+
+    kwargs = update.call_args.kwargs
+    assert kwargs["file_ids"] == ["file_1", "file_2"]
+    assert kwargs["data"]["sg_synced"]["files"] == {
+        "file_1": 9, "file_2": 10
+    }
