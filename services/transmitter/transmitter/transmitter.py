@@ -25,6 +25,7 @@ from constants import (
 
 from utils import get_logger
 from service_base import (
+    EVENT_RETRY_DELAY,
     ErrorBackoff,
     ServiceConfig,
     get_custom_attribs_map,
@@ -194,11 +195,7 @@ class ShotgridTransmitter:
                 backoff.reset()
 
             except Exception:
-                self.log.error(
-                    "Error processing event, retrying in "
-                    f"{backoff.delay:.0f} seconds.",
-                    exc_info=True,
-                )
+                self.log.error("Error processing event.", exc_info=True)
                 if event:
                     set_event_failed(
                         event["id"],
@@ -206,7 +203,11 @@ class ShotgridTransmitter:
                         traceback.format_exc(),
                         project_name=project_name,
                     )
-                backoff.wait()
+                    time.sleep(EVENT_RETRY_DELAY)
+                else:
+                    # Nothing enrolled: AYON is unreachable, wait longer
+                    # after each attempt.
+                    backoff.wait()
 
     def _get_sync_project_names(self):
         """Get project names that are enabled for SG sync."""
@@ -264,8 +265,10 @@ class ShotgridTransmitter:
         if any_in_progress:
             return
 
-        hubs_for_comment_syncing = self._hubs_for_comment_syncing()
-        if not hubs_for_comment_syncing:
+        hubs_for_comment_syncing, failed_projects = (
+            self._hubs_for_comment_syncing()
+        )
+        if not hubs_for_comment_syncing and not failed_projects:
             return
 
         now = arrow.utcnow()
@@ -300,7 +303,6 @@ class ShotgridTransmitter:
             event_id = response["id"]
 
         synced_comments = 0
-        failed_projects = []
         for hub in hubs_for_comment_syncing:
             # One project failing (Flow project removed, permissions...)
             # must not stop comment sync for the other projects.
@@ -328,16 +330,31 @@ class ShotgridTransmitter:
             payload={"synced_comments": synced_comments},
         )
 
-    def _hubs_for_comment_syncing(self) -> list[AyonShotgridHub]:
-        """Checks which projects has Notes sync enabled"""
-        project_names = self._get_sync_project_names()
+    def _hubs_for_comment_syncing(
+        self,
+    ) -> tuple[list[AyonShotgridHub], list[str]]:
+        """Hubs of projects with Notes sync enabled.
+
+        Returns:
+            tuple[list[AyonShotgridHub], list[str]]: The hubs, and the names
+                of projects whose hub could not be created.
+        """
         hubs_for_comment_syncing = []
-        for project_name in project_names:
-            hub = self._get_hub(project_name)
+        failed_projects = []
+        for project_name in self._get_sync_project_names():
+            try:
+                hub = self._get_hub(project_name)
+            except Exception:
+                failed_projects.append(project_name)
+                self.log.warning(
+                    f"Unable to prepare comment sync of {project_name}.",
+                    exc_info=True,
+                )
+                continue
             if "Note" in hub.sg_enabled_entities:
                 hubs_for_comment_syncing.append(hub)
 
-        return hubs_for_comment_syncing
+        return hubs_for_comment_syncing, failed_projects
 
     def _cleanup_in_progress_comment_events(self) -> bool:
         """Clean stuck or hard failed synchronizations"""

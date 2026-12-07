@@ -502,7 +502,9 @@ def update_sg_entity_from_ayon_event(
             sg_assignees = []
             for user_name in new_attribs:
                 ayon_user = ayon_api.get_user(user_name)
-                if not ayon_user or not ayon_user["data"].get("sg_user_id"):
+                if not ayon_user or not (ayon_user.get("data") or {}).get(
+                    "sg_user_id"
+                ):
                     log.warning(f"User {user_name} is not synched to SG yet.")
                     continue
                 sg_assignees.append(
@@ -537,7 +539,8 @@ def update_sg_entity_from_ayon_event(
             f"Unable to update {sg_entity_type} <{sg_id}> in ShotGrid!",
             exc_info=True
         )
-        return None
+        # Fail the event so it is retried, the change would be lost.
+        raise
 
     # SG has no inheritance and AYON only sends an event for the
     # changed folder, update any children inheriting the attributes.

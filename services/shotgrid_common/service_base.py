@@ -18,6 +18,11 @@ log = get_logger(__file__)
 
 DEFAULT_POLLING_FREQUENCY = 10
 
+# Pause after an event failed, before the server offers the next one. Event
+# failures do not grow the error backoff: one bad event must not slow down
+# the events after it.
+EVENT_RETRY_DELAY = 2
+
 # AYON entity fields synced next to the custom attributes from settings.
 BUILTIN_ATTRIBS_MAP = {
     "status": "status_list",
@@ -150,7 +155,8 @@ class ServiceConfig:
     def create_sg_session(self) -> shotgun_api3.Shotgun:
         """Open a connected Flow session with the script credentials."""
         if not self.ssl_validation:
-            shotgun_api3.NO_SSL_VALIDATION = True
+            # The session reads the flag from the `shotgun` module.
+            shotgun_api3.shotgun.NO_SSL_VALIDATION = True
             log.info("SSL validation is disabled.")
 
         validate.validate_sg_url(self.sg_url, verify=self.ssl_validation)

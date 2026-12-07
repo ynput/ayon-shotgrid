@@ -78,6 +78,37 @@ def test_config_without_secret():
             service_base.ServiceConfig.from_server()
 
 
+def test_ssl_validation_disabled():
+    """ The no SSL validation setting reaches the Flow session. """
+    settings = dict(SETTINGS, shotgrid_no_ssl_validation=True)
+    config = service_base.ServiceConfig(
+        settings=settings,
+        sg_url=settings["shotgrid_server"],
+        sg_script_name="ayon_sync",
+        sg_api_key="secret",
+        sg_project_code_field="code",
+        polling_frequency=10,
+    )
+    shotgun_api3 = service_base.shotgun_api3
+    real_shotgun = shotgun_api3.Shotgun
+
+    def offline_shotgun(*args, **kwargs):
+        # a real session object, without contacting a server
+        return real_shotgun(*args, connect=False, **kwargs)
+
+    with mock.patch.object(
+        service_base.validate, "validate_sg_url"
+    ) as validate_url, mock.patch.object(
+        shotgun_api3, "Shotgun", side_effect=offline_shotgun
+    ), mock.patch.object(
+        real_shotgun, "connect"
+    ), mock.patch.object(shotgun_api3.shotgun, "NO_SSL_VALIDATION", False):
+        sg_session = config.create_sg_session()
+
+    assert sg_session.config.no_ssl_validation is True
+    assert validate_url.call_args.kwargs == {"verify": False}
+
+
 def test_error_backoff():
     backoff = service_base.ErrorBackoff(initial=1, maximum=4)
     with mock.patch.object(service_base.time, "sleep") as sleep:

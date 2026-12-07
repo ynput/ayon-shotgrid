@@ -196,8 +196,11 @@ class ShotgridListener:
             {"eventTopic": "shotgrid.event"},
         )
         if response.errors:
-            self.log.error(str(response.errors))
-            return None
+            # Raise so the loop retries: treating it as "no history" would
+            # start from the latest Flow event and skip the backlog.
+            raise RuntimeError(
+                f"Unable to query the last leeched event: {response.errors}"
+            )
         data = response.data["data"]
         for node in data["events"]["edges"]:
             summary = node["node"]["summary"]

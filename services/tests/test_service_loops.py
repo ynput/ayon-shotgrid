@@ -227,12 +227,16 @@ def test_processor_failed_handler():
         processor, "set_event_failed"
     ) as set_failed, mock.patch.object(
         service_base.ErrorBackoff, "wait"
-    ) as backoff_wait:
+    ) as backoff_wait, mock.patch.object(
+        processor.time, "sleep"
+    ) as sleep:
         with pytest.raises(StopLoop):
             proc.start_processing()
 
     set_failed.assert_called_once()
-    backoff_wait.assert_called_once()
+    # a failed event pauses briefly, the error backoff is for outages
+    sleep.assert_called_once_with(service_base.EVENT_RETRY_DELAY)
+    backoff_wait.assert_not_called()
     statuses = [call.kwargs.get("status") for call in update_event.mock_calls]
     assert "finished" not in statuses
 
@@ -323,7 +327,7 @@ def test_transmitter_comment_sync_per_project():
     trans._cleanup_in_progress_comment_events = mock.MagicMock(
         return_value=False)
     trans._hubs_for_comment_syncing = mock.MagicMock(
-        return_value=[broken_hub, ok_hub])
+        return_value=([broken_hub, ok_hub], []))
     trans._get_last_finished_event = mock.MagicMock(return_value=None)
 
     with mock.patch.object(
@@ -336,6 +340,35 @@ def test_transmitter_comment_sync_per_project():
     ok_hub.sync_comments.assert_called_once()
     assert update_event.call_args.kwargs["status"] == "failed"
     assert update_event.call_args.kwargs["payload"] == {"synced_comments": 2}
+
+
+def test_transmitter_comment_sync_hub_failure():
+    """ A project whose hub cannot be created does not stop the others. """
+    trans = make_transmitter()
+    ok_hub = mock.MagicMock(sg_enabled_entities=["Note"])
+    trans._get_sync_project_names = mock.MagicMock(
+        return_value=["broken", "ok"])
+    trans._get_hub = mock.MagicMock(
+        side_effect=[RuntimeError("no Flow project access"), ok_hub])
+
+    assert trans._hubs_for_comment_syncing() == ([ok_hub], ["broken"])
+
+
+def test_leecher_retries_cursor_query():
+    """ An AYON query error must not reset the cursor to the latest Flow
+    event, the backlog would be skipped. """
+    leecher = make_listener()
+    leecher.last_event_id = None
+    with mock.patch.object(
+        listener.ayon_api,
+        "query_graphql",
+        return_value=mock.Mock(errors=["server error"]),
+    ):
+        with pytest.raises(RuntimeError):
+            leecher._leech_events()
+
+    assert leecher.last_event_id is None
+    leecher.sg_session.find_one.assert_not_called()
 
 
 def test_transmitter_hub_cache():

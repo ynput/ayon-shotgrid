@@ -575,13 +575,16 @@ class AyonShotgridHub:
     def sync_comments(self, activities_after_date):
         """Push AYON comments changed since a date to Shotgrid Notes.
 
-        Each comment is synced on its own, one that fails is logged and
-        skipped. A comment linked to a Note is pushed again only when its
-        text or files changed in AYON since the last sync, in either
-        direction (see `get_comment_sync_state`).
+        Every comment is tried. A comment linked to a Note is pushed again
+        only when its text or files changed in AYON since the last sync, in
+        either direction (see `get_comment_sync_state`).
 
         Returns:
             int: Number of comments that changed Shotgrid.
+
+        Raises:
+            RuntimeError: When some comments failed, after trying all of
+                them, so the run is retried instead of moving past them.
         """
         project_activities = list(ayon_api.get_activities(
             self.project_name,
@@ -593,34 +596,37 @@ class AyonShotgridHub:
 
         entity_dicts_by_id = self._get_entity_dicts_for_activities(
             project_activities)
-        sg_notes_by_id = self._get_sg_notes_for_activities(
-            project_activities)
 
         sg_user_id_by_user_name = {}
         synced_comments = 0
+        failed_comments = 0
         for activity in project_activities:
             try:
                 if self._sync_comment(
                     activity,
                     entity_dicts_by_id,
-                    sg_notes_by_id,
                     sg_user_id_by_user_name,
                 ):
                     synced_comments += 1
             except Exception:
+                failed_comments += 1
                 self.log.warning(
                     f"Unable to sync comment {activity['activityId']} "
                     "to Shotgrid.",
                     exc_info=True,
                 )
 
+        if failed_comments:
+            raise RuntimeError(
+                f"{failed_comments} of {len(project_activities)} comments "
+                f"of {self.project_name} failed to sync to Shotgrid."
+            )
         return synced_comments
 
     def _sync_comment(
         self,
         activity,
         entity_dicts_by_id,
-        sg_notes_by_id,
         sg_user_id_by_user_name,
     ):
         """Create or update the Shotgrid Note of one AYON comment.
@@ -663,21 +669,35 @@ class AyonShotgridHub:
                 author_sg_id=sg_user_id,
             )
 
-        sg_note = sg_notes_by_id.get(int(orig_sg_id))
-        if sg_note is None:
-            # Removed in Shotgrid, or the id is not a Note of this project
-            # (older versions stored Reply ids here).
+        try:
+            sg_note_id = int(orig_sg_id)
+        except (TypeError, ValueError):
             self.log.debug(
-                f"Skipping comment {activity_id}, Note {orig_sg_id} was not "
-                f"found in Shotgrid project {self.project_name}."
+                f"Skipping comment {activity_id}, invalid Note id "
+                f"{orig_sg_id!r}."
             )
             return False
 
-        sg_ayon_id = sg_note.get(CUST_FIELD_CODE_ID)
-        if sg_ayon_id and sg_ayon_id != activity_id:
+        sg_note = None
+        if self._sg_project:
+            sg_note = self._sg.find_one(
+                "Note",
+                [
+                    ["project", "is", {
+                        "type": "Project", "id": self._sg_project["id"]
+                    }],
+                    ["id", "is", sg_note_id],
+                ],
+                ["id", "content", CUST_FIELD_CODE_ID, "attachments"],
+            )
+
+        # Only write to a Note that names this comment as its own. Older
+        # versions stored Reply ids as Note ids, an id alone can point to
+        # an unrelated Note.
+        if not sg_note or sg_note.get(CUST_FIELD_CODE_ID) != activity_id:
             self.log.debug(
-                f"Skipping comment {activity_id}, Note {orig_sg_id} belongs "
-                f"to AYON comment {sg_ayon_id}."
+                f"Skipping comment {activity_id}, Note {orig_sg_id} is "
+                f"not its Note in Shotgrid project {self.project_name}."
             )
             return False
 
@@ -694,33 +714,90 @@ class AyonShotgridHub:
         if synced_state == current_state:
             return False
 
-        sg_update_data = {}
-        if current_state["body"] != synced_state["body"]:
-            _, content = self._get_addressings_to(
-                activity["body"], sg_user_id_by_user_name)
-            if sg_note["content"] != content:
-                sg_update_data["content"] = content
-
-        if not sg_ayon_id:
-            sg_update_data[CUST_FIELD_CODE_ID] = activity_id
-
-        # Remove attachments removed from the comment in AYON since the
-        # last sync, never ones AYON did not have.
-        removed_files = (
-            set(synced_state["files"]) - set(current_state["files"])
+        return self._update_sg_note(
+            activity,
+            sg_note,
+            current_state,
+            synced_state,
+            sg_user_id_by_user_name,
         )
-        for sg_atchmt in sg_note["attachments"]:
-            if sg_atchmt["name"] in removed_files:
-                self._sg.delete("Attachment", sg_atchmt["id"])
-                self.log.info(
-                    f"Deleted attachment {sg_atchmt['name']} from SG.")
 
-        if sg_update_data:
-            self._sg.update("Note", sg_note["id"], sg_update_data)
+    def _update_sg_note(
+        self,
+        activity,
+        sg_note,
+        current_state,
+        synced_state,
+        sg_user_id_by_user_name,
+    ):
+        """Push the changes of a comment since its last sync to its Note.
 
-        self._set_comment_synced_state(
-            activity_id, activity_data, current_state)
-        return bool(sg_update_data or removed_files)
+        The sync state is recorded with what got through, also when a step
+        fails, so the next run continues from there.
+
+        Returns:
+            bool: Whether Shotgrid was changed.
+        """
+        synced_body = synced_state["body"]
+        synced_files = set(synced_state["files"])
+        current_files = set(current_state["files"])
+        changed = False
+        try:
+            if current_state["body"] != synced_body:
+                _, content = self._get_addressings_to(
+                    activity["body"], sg_user_id_by_user_name)
+                if sg_note["content"] != content:
+                    self._sg.update(
+                        "Note", sg_note["id"], {"content": content})
+                    changed = True
+                synced_body = current_state["body"]
+
+            # Remove files removed from the comment in AYON since the last
+            # sync, never ones AYON did not have.
+            removed_files = synced_files - current_files
+            for sg_atchmt in sg_note.get("attachments") or []:
+                if sg_atchmt["name"] in removed_files:
+                    self._sg.delete("Attachment", sg_atchmt["id"])
+                    changed = True
+                    self.log.info(
+                        f"Deleted attachment {sg_atchmt['name']} from SG.")
+            synced_files -= removed_files
+
+            added_files = [
+                comment_file
+                for comment_file in activity["activityData"].get("files") or []
+                if get_comment_file_name(comment_file)
+                in current_files - synced_files
+            ]
+            if added_files:
+                changed = True
+                self._upload_comment_files(
+                    sg_note["id"], added_files, synced_files)
+        finally:
+            new_state = {"body": synced_body, "files": sorted(synced_files)}
+            if new_state != synced_state:
+                self._set_comment_synced_state(
+                    activity["activityId"], activity["activityData"], new_state)
+        return changed
+
+    def _upload_comment_files(self, sg_note_id, comment_files, uploaded):
+        """Upload comment files to a Note.
+
+        Args:
+            sg_note_id (int): The Note id.
+            comment_files (list[dict]): Files of the AYON comment.
+            uploaded (set[str]): Gets the name of each uploaded file, also
+                when a later upload fails.
+        """
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for comment_file in comment_files:
+                filename = get_comment_file_name(comment_file)
+                tmp_file = os.path.join(tmp_dir, filename)
+                ayon_api.download_project_file(
+                    self.project_name, comment_file["id"], tmp_file)
+                self._sg.upload("Note", sg_note_id, tmp_file)
+                uploaded.add(filename)
+                self.log.info(f"Uploaded AYON attachment {filename} to SG.")
 
     def _set_comment_synced_state(self, activity_id, activity_data, state):
         activity_data["sg_synced"] = state
@@ -729,29 +806,6 @@ class AyonShotgridHub:
             activity_id,
             data=activity_data,
         )
-
-    def _get_sg_notes_for_activities(self, project_activities):
-        """Fetch the Shotgrid Notes linked to comments, in one query."""
-        sg_note_ids = set()
-        for activity in project_activities:
-            sg_note_id = activity["activityData"].get("sg_note_id")
-            if sg_note_id:
-                sg_note_ids.add(int(sg_note_id))
-
-        if not sg_note_ids or not self._sg_project:
-            return {}
-
-        sg_notes = self._sg.find(
-            "Note",
-            [
-                ["project", "is", {
-                    "type": "Project", "id": self._sg_project["id"]
-                }],
-                ["id", "in", list(sg_note_ids)],
-            ],
-            ["id", "content", CUST_FIELD_CODE_ID, "attachments"],
-        )
-        return {sg_note["id"]: sg_note for sg_note in sg_notes}
 
     def _get_entity_dicts_for_activities(self, project_activities):
         """Build a dictionary mapping entity IDs to corresponding entity data.
@@ -855,28 +909,29 @@ class AyonShotgridHub:
 
         note_id = result["id"]
 
+        # Link the Note first, files are recorded once uploaded: a failed
+        # upload is retried on the next run instead of creating a new Note.
         activity_data = activity["activityData"]
         activity_data["sg_note_id"] = note_id
-        activity_data["sg_synced"] = get_comment_sync_state(
-            activity["body"], activity_data)
+        activity_data["sg_synced"] = {"body": activity["body"], "files": []}
         ayon_api.update_activity(
             project_name,
             activity["activityId"],
             data=activity_data,
         )
 
-        # download attachments temporarily to upload to SG
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            for atchmt in activity_data.get("files", []):
-                self.log.debug(f"{atchmt = }")
-                filename = get_comment_file_name(atchmt)
-                tmp_file = os.path.join(tmp_dir, filename)
-                ayon_api.download_project_file(
-                    project_name, atchmt["id"], tmp_file)
-                self.log.debug(
-                    f"Downloaded AYON attachment {filename} to {tmp_file}.")
-                self._sg.upload("Note", note_id, tmp_file)
-                self.log.info(f"Uploaded AYON attachment {filename} to SG.")
+        comment_files = activity_data.get("files") or []
+        if comment_files:
+            uploaded = set()
+            try:
+                self._upload_comment_files(note_id, comment_files, uploaded)
+            finally:
+                if uploaded:
+                    self._set_comment_synced_state(
+                        activity["activityId"],
+                        activity_data,
+                        {"body": activity["body"], "files": sorted(uploaded)},
+                    )
         return True
 
     def _get_addressings_to(self, content, sg_user_id_by_user_name):

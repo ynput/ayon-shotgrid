@@ -19,7 +19,12 @@ import shotgun_api3
 
 import validate
 from utils import get_logger
-from service_base import ErrorBackoff, ServiceConfig, set_event_failed
+from service_base import (
+    EVENT_RETRY_DELAY,
+    ErrorBackoff,
+    ServiceConfig,
+    set_event_failed,
+)
 
 
 class ShotgridProcessor:
@@ -180,26 +185,25 @@ class ShotgridProcessor:
                     time.sleep(self.sg_polling_frequency)
                     continue
 
-                if self._process_event(event):
-                    backoff.reset()
-                else:
+                backoff.reset()
+                if not self._process_event(event):
                     # Give a short Flow or AYON hiccup time to pass before
                     # the server offers the failed event again.
-                    backoff.wait()
+                    time.sleep(EVENT_RETRY_DELAY)
 
             except Exception:
-                self.log.error(
-                    "Unable to process events, retrying in "
-                    f"{backoff.delay:.0f} seconds.",
-                    exc_info=True,
-                )
+                self.log.error("Unable to process events.", exc_info=True)
                 if event:
                     set_event_failed(
                         event["id"],
                         "An error occurred while processing the event.",
                         traceback.format_exc(),
                     )
-                backoff.wait()
+                    time.sleep(EVENT_RETRY_DELAY)
+                else:
+                    # Nothing enrolled: AYON is unreachable, wait longer
+                    # after each attempt.
+                    backoff.wait()
 
     def _process_event(self, event) -> bool:
         """Run the handlers registered for an enrolled event.

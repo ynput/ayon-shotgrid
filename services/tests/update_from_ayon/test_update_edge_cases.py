@@ -319,3 +319,19 @@ def test_hub_raises_when_ayon_unreachable(mockgun_project):
             side_effect=ConnectionError("AYON is restarting"))
         with pytest.raises(ConnectionError):
             AyonShotgridHub(mg, "test_project", "test")
+
+
+def test_failed_flow_update_fails_event(hub_and_project, sg_shot_entity):
+    """ A Flow write error fails the event so it is retried. """
+    _, shot_entity = sg_shot_entity
+    with mock.patch.object(
+        hub_and_project["mg"],
+        "update",
+        side_effect=ConnectionError("Flow unreachable"),
+    ):
+        with pytest.raises(ConnectionError):
+            _react(
+                hub_and_project,
+                shot_entity,
+                _event("entity.folder.status_changed", "Final"),
+            )

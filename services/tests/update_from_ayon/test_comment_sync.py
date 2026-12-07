@@ -227,16 +227,15 @@ def test_removed_attachment_only(comment_hub):
         "sg_synced": {"body": "see files", "files": ["a.png", "b.png"]},
     })])
 
-    real_find = mg.find
+    real_find_one = mg.find_one
 
-    def find(entity_type, *args, **kwargs):
-        notes = real_find(entity_type, *args, **kwargs)
-        if entity_type == "Note":
-            for sg_note in notes:
-                sg_note["attachments"] = attachments
-        return notes
+    def find_one(entity_type, *args, **kwargs):
+        sg_note = real_find_one(entity_type, *args, **kwargs)
+        if entity_type == "Note" and sg_note:
+            sg_note["attachments"] = attachments
+        return sg_note
 
-    with mock.patch.object(mg, "find", side_effect=find), \
+    with mock.patch.object(mg, "find_one", side_effect=find_one), \
          mock.patch.object(mg, "delete") as sg_delete:
         _sync(hub, mg, fake, _folder(sg_shot))
 
@@ -244,6 +243,8 @@ def test_removed_attachment_only(comment_hub):
 
 
 def test_failing_comment_does_not_stop_others(comment_hub):
+    """ The other comments are synced, then the run reports the failure so
+    the failed comment is tried again. """
     hub, mg, sg_shot = comment_hub
     fake = FakeActivities([
         _comment("broken", activity_id="broken"),
@@ -258,11 +259,89 @@ def test_failing_comment_does_not_stop_others(comment_hub):
             project_name, entity_dict, activity, *args, **kwargs)
 
     with mock.patch.object(hub, "_create_sg_note", side_effect=create_note):
-        synced, _ = _sync(hub, mg, fake, _folder(sg_shot))
+        with pytest.raises(RuntimeError, match="1 of 2 comments"):
+            _sync(hub, mg, fake, _folder(sg_shot))
 
-    assert synced == 1
     assert [note["content"] for note in mg.find("Note", [], ["content"])] == [
         "fine"
+    ]
+
+
+def test_legacy_link_to_unowned_note(comment_hub):
+    """ An old link to a Note that does not name the comment as its own
+    (a Reply id stored as Note id) is never written through. """
+    hub, mg, sg_shot = comment_hub
+    note = mg.create("Note", {
+        "project": hub.sg_project,
+        "content": "unrelated note",
+    })
+    fake = FakeActivities([
+        _comment("> quote\n\nreply", {"sg_note_id": note["id"]})
+    ])
+
+    synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
+    assert (synced, writes, fake.updates) == (0, [], [])
+
+    fake.activities[0]["body"] = "> quote\n\nedited reply"
+    synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
+    assert (synced, writes, fake.updates) == (0, [], [])
+    note = mg.find_one("Note", [["id", "is", note["id"]]], ["content"])
+    assert note["content"] == "unrelated note"
+
+
+def test_invalid_note_id(comment_hub):
+    hub, mg, sg_shot = comment_hub
+    fake = FakeActivities([
+        _comment("bad link", {"sg_note_id": "not a number"}, "bad"),
+        _comment("new comment", activity_id="new"),
+    ])
+
+    synced, _ = _sync(hub, mg, fake, _folder(sg_shot))
+    assert synced == 1
+
+
+def test_failed_upload_retried(comment_hub, tmp_path):
+    """ Files are recorded once uploaded, a failed upload is retried on
+    the next run without creating another Note. """
+    hub, mg, sg_shot = comment_hub
+    files = [
+        {"id": "file_a", "filename": "a.png"},
+        {"id": "file_b", "filename": "annotations/b.png"},
+    ]
+    fake = FakeActivities([_comment("see files", {"files": files})])
+
+    def download(project_name, file_id, filepath, **kwargs):
+        with open(filepath, "w") as stream:
+            stream.write(file_id)
+
+    uploads = []
+
+    def upload(entity_type, entity_id, path, **kwargs):
+        name = path.split("/")[-1]
+        if name == "b.png" and "failed" not in uploads:
+            uploads.append("failed")
+            raise ConnectionError("Flow upload failed")
+        uploads.append(name)
+
+    with mock.patch(
+        "ayon_api.download_project_file", side_effect=download
+    ), mock.patch.object(mg, "upload", side_effect=upload, create=True):
+        with pytest.raises(RuntimeError):
+            _sync(hub, mg, fake, _folder(sg_shot))
+        assert fake.activities[0]["activityData"]["sg_synced"] == {
+            "body": "see files", "files": ["a.png"]
+        }
+
+        synced, _ = _sync(hub, mg, fake, _folder(sg_shot))
+        assert synced == 1
+
+        synced, writes = _sync(hub, mg, fake, _folder(sg_shot))
+        assert (synced, writes) == (0, [])
+
+    assert uploads == ["a.png", "failed", "b.png"]
+    assert len(mg.find("Note", [])) == 1
+    assert fake.activities[0]["activityData"]["sg_synced"]["files"] == [
+        "a.png", "b.png"
     ]
 
 
