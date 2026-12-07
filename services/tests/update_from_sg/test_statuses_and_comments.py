@@ -270,3 +270,25 @@ def test_update_comment_recorded_attachment_removed():
     kwargs = update.call_args.kwargs
     assert kwargs["file_ids"] == ["file_2"]
     assert kwargs["data"]["sg_synced"]["files"] == {"file_2": 20}
+
+
+def test_update_comment_from_own_note_keeps_mentions():
+    """ A Note made from an AYON comment shows mentions as plain names.
+    A change of that Note in Flow (closed, attachment) does not rewrite the
+    comment with a second mention. """
+    parent = mock.MagicMock(id="folder_1")
+    comment = _ayon_comment("[Bob](user:bob) please check", [])
+    sg_note = {"id": 5, "content": "Bob please check", "attachments": []}
+    with mock.patch.object(utils.ayon_api, "update_activity") as update:
+        utils._update_comment(
+            mock.MagicMock(),
+            "test_project",
+            parent,
+            "folder",
+            comment,
+            sg_note,
+            # what handle_comment builds from the Note's addressings_to
+            "[Bob Smith](user:bob) Bob please check",
+        )
+
+    update.assert_not_called()

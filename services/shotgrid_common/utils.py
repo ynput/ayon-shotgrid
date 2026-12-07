@@ -1929,6 +1929,13 @@ def _update_comment(
     ay_activity_id = ayon_comment["activityId"]
     prev_content = ayon_comment["body"]
 
+    # A Note made from this comment holds its text with the mentions as
+    # plain names: the text did not change, keep the comment's mentions.
+    if sg_note["content"] == MENTION_LINK_REGEX.sub(
+        lambda match: match.group(1), prev_content
+    ):
+        content = prev_content
+
     # Compare comment origin (parent)
     prev_origin_id = ayon_comment["activityData"]["origin"]["id"]
     new_origin_id = ay_parent_entity.id

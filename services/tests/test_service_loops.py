@@ -134,6 +134,30 @@ def test_leecher_skips_event_failing_permanently():
     assert leecher.last_event_id == 101
 
 
+def test_leecher_outage_never_skips_event():
+    """ Connection errors and AYON server errors are retried without
+    counting toward the skip limit. """
+    leecher = make_listener()
+    leecher.sg_session.find.return_value = [make_sg_event(101)]
+    server_error = HTTPRequestError(
+        "Service unavailable", mock.Mock(status_code=503))
+    errors = (
+        [ConnectionError("AYON restarting")] * listener.MAX_DISPATCH_ATTEMPTS
+        + [server_error] * listener.MAX_DISPATCH_ATTEMPTS
+    )
+    with mock.patch.object(
+        listener.ayon_api, "dispatch_event", side_effect=errors
+    ):
+        for error in errors:
+            with pytest.raises(type(error)):
+                leecher._leech_events()
+            assert leecher.last_event_id == 100
+
+    with mock.patch.object(listener.ayon_api, "dispatch_event"):
+        assert leecher._leech_events()
+    assert leecher.last_event_id == 101
+
+
 def test_leecher_ignores_own_events():
     leecher = make_listener()
     leecher.sg_session.find.return_value = [

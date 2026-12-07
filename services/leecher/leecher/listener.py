@@ -30,6 +30,7 @@ from constants import (
 )
 
 import ayon_api
+import requests
 
 # A Flow event that keeps failing to dispatch is skipped after this many
 # attempts, so it cannot stall the leecher.
@@ -422,13 +423,29 @@ class ShotgridListener:
             self.send_shotgrid_event_to_ayon(event, sg_projects_by_id)
 
         except ayon_api.exceptions.HTTPRequestError as exc:
-            response = getattr(exc, "response", None)
-            if getattr(response, "status_code", None) == 409:
+            status_code = getattr(
+                getattr(exc, "response", None), "status_code", None)
+            if status_code == 409:
                 self.log.debug(
                     f"Flow event {event['id']} is already in AYON."
                 )
                 return
+            if status_code is not None and status_code >= 500:
+                # AYON is failing, retry without counting it against the
+                # event.
+                raise
             self._handle_dispatch_error(event)
+
+        except (
+            ConnectionError,
+            TimeoutError,
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout,
+            ayon_api.exceptions.ServerNotReached,
+        ):
+            # AYON is unreachable, retry without counting it against the
+            # event.
+            raise
 
         except Exception:
             self._handle_dispatch_error(event)

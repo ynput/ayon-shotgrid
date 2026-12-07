@@ -210,3 +210,69 @@ def test_create_project_missing_in_flow(empty_project, mockgun_project):  # noqa
     project = ayon_api.get_project(project_name)
     assert project["attrib"][constants.SHOTGRID_ID_ATTRIB] == str(
         sg_project["id"])
+
+
+@live_only
+def test_comment_attachment_live(empty_project, mockgun_project, tmp_path):  # noqa: F811
+    """ A real AYON comment file reaches the Note, its Attachment id is
+    recorded, and removing the file in AYON removes that Attachment. """
+    mg, _ = mockgun_project
+    project_name = empty_project.project_name
+    hub, _, folder_id = _linked_shot(empty_project, mg)
+    since = (
+        datetime.datetime.now(datetime.timezone.utc)
+        - datetime.timedelta(minutes=5)
+    )
+    image = tmp_path / "preview.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    response = ayon_api.upload_file(
+        f"projects/{project_name}/files",
+        str(image),
+        request_type=ayon_api.RequestTypes.post,
+        headers={"Content-Type": "image/png", "x-file-name": "preview.png"},
+    )
+    file_id = response.json()["id"]
+    activity_id = ayon_api.create_activity(
+        project_name, folder_id, "folder", "comment",
+        body="see attached", file_ids=[file_id],
+    )
+
+    uploaded = []
+
+    def upload(entity_type, entity_id, path, **kwargs):
+        with open(path, "rb") as stream:
+            uploaded.append(stream.read())
+        return 777
+
+    with mock.patch.object(mg, "upload", side_effect=upload, create=True):
+        assert hub.sync_comments(since) == 1
+        # the downloaded AYON file is what got uploaded
+        assert uploaded == [image.read_bytes()]
+        activity = ayon_api.get_activity_by_id(project_name, activity_id)
+        assert activity["activityData"]["sg_synced"]["files"] == {
+            file_id: 777
+        }
+
+        with SyncWrites(mg) as writes:
+            assert hub.sync_comments(since) == 0
+        assert (writes.flow, writes.ayon) == ([], [])
+
+    ayon_api.update_activity(project_name, activity_id, file_ids=[])
+    real_find_one = mg.find_one
+
+    def find_one(entity_type, *args, **kwargs):
+        entity = real_find_one(entity_type, *args, **kwargs)
+        if entity_type == "Note" and entity:
+            entity["attachments"] = [
+                {"type": "Attachment", "id": 777, "name": "preview.png"},
+                {"type": "Attachment", "id": 778, "name": "preview.png"},
+            ]
+        return entity
+
+    with mock.patch.object(mg, "find_one", side_effect=find_one), \
+         mock.patch.object(mg, "delete") as sg_delete:
+        hub.sync_comments(since)
+
+    sg_delete.assert_called_once_with("Attachment", 777)
+    activity = ayon_api.get_activity_by_id(project_name, activity_id)
+    assert activity["activityData"]["sg_synced"]["files"] == {}
