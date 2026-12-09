@@ -1845,6 +1845,14 @@ def _update_comment(
         ay_atchmts = ayon_comment["activityData"].get("files", []).copy()
         sg_atchmt_names = [atchmt["name"] for atchmt in sg_atchmts]
 
+        # Transparent annotation images are not synced to SG, keep them.
+        transparent_ids = {
+            annotation.get("transparent")
+            for annotation in (
+                ayon_comment["activityData"].get("annotations") or []
+            )
+        }
+
         for ay_atchmt in ay_atchmts:
             ay_atchmt_name = ay_atchmt["filename"]
             if ay_atchmt_name in sg_atchmt_names:
@@ -1852,6 +1860,8 @@ def _update_comment(
                 idx = sg_atchmt_names.index(ay_atchmt_name)
                 del sg_atchmts[idx]
                 del sg_atchmt_names[idx]
+            elif ay_atchmt["id"] in transparent_ids:
+                file_ids.append(ay_atchmt["id"])
             else: # delete ayon attachment? or should i just keep it on the ayon server?
                 # ayon_api.delete_file( # that's not available :`(
                 #     endpoint=f"projects/{project_name}/files/{ay_atchmt['id']}"

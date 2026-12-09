@@ -731,7 +731,15 @@ class AyonShotgridHub:
 
         # download attachments temporarily to upload to SG
         tmp_dir = tempfile.mkdtemp()
+
+        # Transparent annotations are not synced to SG.
+        transparent_ids = {
+            annotation.get("transparent")
+            for annotation in activity_data.get("annotations") or []
+        }
         for atchmt in activity_data["files"]:
+            if atchmt["id"] in transparent_ids:
+                continue
             self.log.debug(f"{atchmt = }")
             tmp_file = os.path.join(tmp_dir, atchmt["filename"])
             ayon_api.download_project_file(project_name, atchmt["id"], tmp_file)
