@@ -186,6 +186,17 @@ class ShotgridProcessor:
                     continue
 
                 backoff.reset()
+                if event["status"] == "in_progress":
+                    # A job returned to this host is left over from an
+                    # interrupted processor. Fail it so enrollment counts
+                    # the next attempt against the existing retry limit.
+                    ayon_api.update_event(
+                        event["id"],
+                        status="failed",
+                        description="Processor interrupted while processing this event.",
+                    )
+                    continue
+
                 if not self._process_event(event):
                     # Give a short Flow or AYON hiccup time to pass before
                     # the server offers the failed event again.
