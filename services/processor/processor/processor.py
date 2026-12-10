@@ -238,6 +238,17 @@ class ShotgridProcessor:
                     time.sleep(self.sg_polling_frequency)
                     continue
 
+                if event["status"] == "in_progress":
+                    # A job returned to this host is left over from an
+                    # interrupted processor. Fail it so enrollment counts
+                    # the next attempt against the existing retry limit.
+                    ayon_api.update_event(
+                        event["id"],
+                        status="failed",
+                        description="Processor interrupted while processing this event.",
+                    )
+                    continue
+
                 # Get source event because it is having payload to process
                 source_event = ayon_api.get_event(event["dependsOn"])
                 payload = source_event["payload"]
