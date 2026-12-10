@@ -57,3 +57,4 @@ services/transmitter/utils.py
 
 # ignore mkdocs build
 site/
+.docs-setup/
