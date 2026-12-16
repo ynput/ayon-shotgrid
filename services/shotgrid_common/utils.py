@@ -6,6 +6,7 @@ import hashlib
 import logging
 import collections
 import math
+import re
 import tempfile
 from typing import Dict, Optional, Union, Any, List
 
@@ -79,6 +80,45 @@ def get_logger(name: str) -> logging.Logger:
 
 # create logger
 log = get_logger(__name__)
+
+# An AYON mention in comment markdown: `[Label](user:name)`
+MENTION_LINK_REGEX = re.compile(r"\[([^\]]*)\]\(user:([\w.\-]+)\)")
+
+
+def get_comment_file_name(comment_file: dict) -> str:
+    """File name of an AYON comment attachment, without folders.
+
+    Annotations from AYON store a path as the file name.
+    """
+    return comment_file["filename"].split("/")[-1]
+
+
+def get_comment_sync_state(body: str, activity_data: dict) -> dict:
+    """The comment content compared between syncs with Shotgrid.
+
+    Stored as `sg_synced` in the comment data after each sync, in either
+    direction. A comment whose text and files still match was not changed
+    in AYON since, so nothing is pushed back (a pushed Note would otherwise
+    be pushed again on every sync).
+
+    The files map each AYON file id to its Shotgrid Attachment id, recorded
+    where the sync knows it. Here it is not known (None), and Attachments
+    with an unknown id are never removed from Shotgrid.
+
+    Args:
+        body (str): The comment text.
+        activity_data (dict): The comment data, holding its files.
+
+    Returns:
+        dict: The comment text and its files.
+    """
+    return {
+        "body": body,
+        "files": {
+            comment_file["id"]: None
+            for comment_file in activity_data.get("files") or []
+        },
+    }
 
 
 def get_event_hash(event_topic: str, event_id: int) -> str:
@@ -1800,6 +1840,7 @@ def handle_comment(sg_ay_dict, sg_session, entity_hub):
             ay_parent_entity["entity_type"],
             ayon_comment,
             sg_note,
+            content,
         )
     #updates SG with AYON comment id
     sg_session.update(
@@ -1850,13 +1891,18 @@ def handle_reply(sg_ay_dict, sg_session, entity_hub):
             ayon_user_name,
             content,
             sg_reply,
+            sg_note_type="Reply",
         )
     else:
         ayon_api.update_activity(
             project_name,
             ayon_comment["activityId"],
             body=content,
-            data=ayon_comment["activityData"],
+            data={
+                "sg_note_type": "Reply",
+                "sg_synced": get_comment_sync_state(
+                    content, ayon_comment["activityData"]),
+            },
         )
 
 
@@ -1866,15 +1912,43 @@ def _update_comment(
     ay_parent_entity,
     ay_parent_entity_type,
     ayon_comment,
-    sg_note
+    sg_note,
+    content,
 ):
+    """Update an AYON comment from its Shotgrid Note.
+
+    The comment gets the Note content and the Note attachments. Nothing is
+    written when both already match.
+
+    Args:
+        content (str): The Note content converted for AYON, with mentions.
+
+    Returns:
+        str: The AYON comment id.
+    """
     ay_activity_id = ayon_comment["activityId"]
     prev_content = ayon_comment["body"]
+
+    # A Note made from this comment holds its text with the mentions as
+    # plain names: the text did not change, keep the comment's mentions and
+    # only add users newly addressed in Shotgrid.
+    if sg_note["content"] == MENTION_LINK_REGEX.sub(
+        lambda match: match.group(1), prev_content
+    ):
+        mentioned = {
+            match.group(2)
+            for match in MENTION_LINK_REGEX.finditer(prev_content)
+        }
+        new_mentions = [
+            match.group(0)
+            for match in MENTION_LINK_REGEX.finditer(content)
+            if match.group(2) not in mentioned
+        ]
+        content = " ".join(new_mentions + [prev_content])
 
     # Compare comment origin (parent)
     prev_origin_id = ayon_comment["activityData"]["origin"]["id"]
     new_origin_id = ay_parent_entity.id
-    new_origin = None
     if prev_origin_id != new_origin_id:
         new_origin = {
             "id": ay_parent_entity.id,
@@ -1885,59 +1959,84 @@ def _update_comment(
             new_origin["subtype"] = ay_parent_entity["folder_type"]  # Version defines no folder type
         except KeyError:
             pass
-    if (sg_note["content"] != prev_content or new_origin):
-        if new_origin:
-            # TODO this statement seem to have no effect.
-            # It seems that re-parenting a comment has not to be implemented in API
-            log.warning(
-                "Cannot re-parent comment from %r to new folder %r "
-                "due to AYON api limitation.",
-                ayon_comment["activityData"]["origin"],
-                new_origin
-            )
-            # ayon_comment["activityData"]["origin"] = new_origin
+        # It seems that re-parenting a comment has not to be implemented in API
+        log.warning(
+            "Cannot re-parent comment from %r to new folder %r "
+            "due to AYON api limitation.",
+            ayon_comment["activityData"]["origin"],
+            new_origin
+        )
 
-    # check for new or modified attachments#
-    file_ids = []
-    if sg_note.get("attachments"):
-        sg_atchmts = sg_note["attachments"].copy()
-        ay_atchmts = ayon_comment["activityData"].get("files", []).copy()
-        sg_atchmt_names = [atchmt["name"] for atchmt in sg_atchmts]
+    # Keep the AYON files that are still on the Note, add the new ones.
+    activity_data = ayon_comment["activityData"]
+    ay_atchmts = activity_data.get("files") or []
+    sg_atchmts = list(sg_note.get("attachments") or [])
+    synced_files = (activity_data.get("sg_synced") or {}).get("files") or {}
+    # Transparent annotation images are not synced to SG, keep them.
+    transparent_ids = {
+        annotation.get("transparent")
+        for annotation in activity_data.get("annotations") or []
+    }
 
-        # Transparent annotation images are not synced to SG, keep them.
-        transparent_ids = {
-            annotation.get("transparent")
-            for annotation in (
-                ayon_comment["activityData"].get("annotations") or []
-            )
-        }
+    # AYON file id -> Shotgrid Attachment id (None when not certain)
+    files = {}
+    # Files whose Attachment id is recorded keep it, or are dropped when
+    # that Attachment was removed from the Note.
+    for ay_atchmt in ay_atchmts:
+        sg_atchmt_id = synced_files.get(ay_atchmt["id"])
+        if sg_atchmt_id is None:
+            continue
+        sg_atchmt = next(
+            (
+                sg_atchmt
+                for sg_atchmt in sg_atchmts
+                if sg_atchmt["id"] == sg_atchmt_id
+            ),
+            None
+        )
+        if sg_atchmt is not None:
+            files[ay_atchmt["id"]] = sg_atchmt_id
+            sg_atchmts.remove(sg_atchmt)
 
-        for ay_atchmt in ay_atchmts:
-            ay_atchmt_name = ay_atchmt["filename"]
-            if ay_atchmt_name in sg_atchmt_names:
-                file_ids.append(ay_atchmt["id"])
-                idx = sg_atchmt_names.index(ay_atchmt_name)
-                del sg_atchmts[idx]
-                del sg_atchmt_names[idx]
-            elif ay_atchmt["id"] in transparent_ids:
-                file_ids.append(ay_atchmt["id"])
-            else: # delete ayon attachment? or should i just keep it on the ayon server?
-                # ayon_api.delete_file( # that's not available :`(
-                #     endpoint=f"projects/{project_name}/files/{ay_atchmt['id']}"
-                # )
-                pass
+    # Other files match by name. A file recorded without an id stays
+    # without one, and with several Attachments of that name the one a file
+    # came from is not known: such files never get an id, so they are never
+    # removed from the Note by id.
+    for ay_atchmt in ay_atchmts:
+        file_id = ay_atchmt["id"]
+        if synced_files.get(file_id) is not None:
+            continue
+        ay_atchmt_name = get_comment_file_name(ay_atchmt)
+        same_name = [
+            sg_atchmt
+            for sg_atchmt in sg_atchmts
+            if sg_atchmt["name"] == ay_atchmt_name
+        ]
+        if not same_name:
+            if file_id in transparent_ids:
+                files[file_id] = None
+            continue
+        known = file_id not in synced_files and len(same_name) == 1
+        files[file_id] = same_name[0]["id"] if known else None
+        sg_atchmts.remove(same_name[0])
 
-        for sg_atchmt in sg_atchmts:
-            # we can assume only new attachments here bc we popped the already existing ones
-            if atch_id := _handle_attachment(sg_session, sg_atchmt, project_name):
-                file_ids.append(atch_id)
+    # only new attachments are left, the existing ones were removed above
+    for sg_atchmt in sg_atchmts:
+        if atch_id := _handle_attachment(sg_session, sg_atchmt, project_name):
+            files[atch_id] = sg_atchmt["id"]
 
-    ayon_api.update_activity(   #! gotta check if this causes notes to be updated everytime
+    files_changed = (
+        sorted(files) != sorted(ay_atchmt["id"] for ay_atchmt in ay_atchmts)
+    )
+    if content == prev_content and not files_changed:
+        return ay_activity_id
+
+    ayon_api.update_activity(
         project_name,
         ay_activity_id,
-        body=sg_note["content"],
-        data=ayon_comment["activityData"],
-        file_ids=file_ids,
+        body=content,
+        data={"sg_synced": {"body": content, "files": files}},
+        file_ids=list(files),
     )
     return ay_activity_id
 
@@ -2103,14 +2202,24 @@ def _add_comment(
     ayon_username,
     text,
     sg_note,
+    sg_note_type="Note",
 ):
     con = ayon_api.get_server_api_connection()
     with con.as_username(ayon_username):
-        attachment_ids = []
+        # AYON file id -> Shotgrid Attachment id
+        files = {}
         if sg_note_atchmts := sg_note.get("attachments"):
             for atch in sg_note_atchmts:
                 if atch_id := _handle_attachment(sg_session, atch, project_name):
-                    attachment_ids.append(atch_id)
+                    files[atch_id] = atch["id"]
+        attachment_ids = list(files)
+
+        data = {
+            "sg_note_id": sg_note["id"],
+            "sg_synced": {"body": text, "files": files},
+        }
+        if sg_note_type != "Note":
+            data["sg_note_type"] = sg_note_type
 
         activity_id = ayon_api.create_activity(
             project_name,
@@ -2118,7 +2227,7 @@ def _add_comment(
             ayon_entity_type,
             "comment",
             body=text,
-            data={"sg_note_id": sg_note["id"]},
+            data=data,
             file_ids=attachment_ids,
         )
         log.info(f"Created note {activity_id}")
