@@ -55,6 +55,7 @@ class ShotgridTransmitter:
         """
         self.log.info("Initializing the Shotgrid Transmitter.")
 
+        # project name -> (hub, time it was created)
         self._cached_hubs = {}
         try:
             self.config = ServiceConfig.from_server()
