@@ -19,6 +19,12 @@ import shotgun_api3
 
 import validate
 from utils import get_logger
+from service_base import (
+    EVENT_RETRY_DELAY,
+    ErrorBackoff,
+    ServiceConfig,
+    set_event_failed,
+)
 
 
 class ShotgridProcessor:
@@ -48,81 +54,23 @@ class ShotgridProcessor:
         self.handlers_map = None
 
         try:
-            ayon_api.init_service()
-            self.settings = ayon_api.get_service_addon_settings()
-            service_settings = self.settings["service_settings"]
-
-            self.sg_url = self.settings["shotgrid_server"]
-            self.sg_project_code_field = self.settings[
-                "shotgrid_project_code_field"]
-
-            # get server op related ShotGrid script api properties
-            shotgrid_secret = ayon_api.get_secret(
-                service_settings["script_key"])
-
-            if isinstance(shotgrid_secret, list):
-                raise ValueError(
-                    "Shotgrid API Key not found. Make sure to set it in the "
-                    "Addon System settings. "
-                    "`ayon+settings://shotgrid/service_settings/script_key`"
-                )
-
-            self.sg_api_key = shotgrid_secret.get("value")
-            if not self.sg_api_key:
-                raise ValueError(
-                    "Shotgrid API Key not found. Make sure to set it in the "
-                    "Addon System settings."
-                )
-
-            self.sg_script_name = service_settings["script_name"]
-            if not self.sg_script_name:
-                raise ValueError(
-                    "Shotgrid Script Name not found. Make sure to set it in "
-                    "the Addon System settings."
-                )
-
-            try:
-                self.sg_polling_frequency = int(
-                    service_settings["polling_frequency"]
-                )
-            except Exception:
-                self.sg_polling_frequency = 10
-
-            # SSL validation
-            if self.settings.get("shotgrid_no_ssl_validation", False):
-                shotgun_api3.NO_SSL_VALIDATION = True
-                self.log.info("SSL validation is disabled.")
+            self.config = ServiceConfig.from_server()
+            self.settings = self.config.settings
+            self.sg_url = self.config.sg_url
+            self.sg_project_code_field = self.config.sg_project_code_field
+            self.sg_script_name = self.config.sg_script_name
+            self.sg_polling_frequency = self.config.polling_frequency
 
             sg_connection = self.get_sg_connection()
 
-            self.custom_attribs_map = {
-                attr["ayon"]: attr["sg"]
-                for attr in self.settings["compatibility_settings"]["custom_attribs_map"]
-                if attr["sg"]
-            }
-            self.custom_attribs_map.update({
-                "status": "status_list",
-                "tags": "tags",
-                "assignees": "task_assignees"
-            })
+            self.custom_attribs_map = self.config.custom_attribs_map
+            self.custom_attribs_types = self.config.custom_attribs_types
+            self.sg_enabled_entities = self.config.sg_enabled_entities
 
-            self.custom_attribs_types = {
-                attr["sg"]: (attr["type"], attr["scope"])
-                for attr in self.settings["compatibility_settings"]["custom_attribs_map"]
-                if attr["sg"]
-            }
-            self.sg_enabled_entities = self.settings["compatibility_settings"]["shotgrid_enabled_entities"]
-
-            if not all([self.sg_url, self.sg_script_name, self.sg_api_key]):
-                msg = "Addon is missing settings, check " \
-                      "'AYON > Studio Settings > Shotgrid' and fill out all the fields."
-                self.log.error(msg)
-                raise ValueError(msg)
-
-        except Exception as e:
+        except Exception:
             self.log.error("Unable to get Addon settings from the server.")
             self.log.error(traceback.format_exc())
-            raise e
+            raise
 
         # Validation
         try:
@@ -192,22 +140,18 @@ class ShotgridProcessor:
 
         if self._sg is None:
             try:
-                validate.validate_sg_url(self.sg_url)
-                self._sg = shotgun_api3.Shotgun(
-                    self.sg_url,
-                    script_name=self.sg_script_name,
-                    api_key=self.sg_api_key
-                )
-            except Exception as e:
+                self._sg = self.config.create_sg_session()
+            except Exception:
                 self.log.error("Unable to create Shotgrid Session.")
-                raise e
+                raise
+            return self._sg
 
         try:
             self._sg.connect()
 
-        except Exception as e:
+        except Exception:
             self.log.error("Unable to connect to Shotgrid.")
-            raise e
+            raise
 
         return self._sg
 
@@ -223,7 +167,9 @@ class ShotgridProcessor:
         will trigger the `handlers/project_sync.py` since that one has the
         attribute REGISTER_EVENT_TYPE = ["create-project"]
         """
+        backoff = ErrorBackoff()
         while True:
+            event = None
             try:
                 event = ayon_api.enroll_event_job(
                     "shotgrid.event*",
@@ -235,83 +181,104 @@ class ShotgridProcessor:
                 )
 
                 if not event:
+                    backoff.reset()
                     time.sleep(self.sg_polling_frequency)
                     continue
 
-                # Get source event because it is having payload to process
-                source_event = ayon_api.get_event(event["dependsOn"])
-                payload = source_event["payload"]
-                summary = source_event["summary"]
-
-                if source_sg_event_id := summary.get("sg_event_id"):
-                    event_id_text = (
-                        f". Shotgrid Event ID: {source_sg_event_id}."
-                    )
-                else:
-                    event_id_text = "."
-
-                if not payload:
-                    # TODO: maybe remove this - unrealistic scenario
-                    ayon_api.update_event(
-                        event["id"],
-                        description=(
-                            f"Unable to process the event{event_id_text} > "
-                            f"<{source_event['id']}> since it has no "
-                            "Shotgrid Payload!"
-                        ),
-                        status="finished"
-                    )
-                    continue
-
-                failed = False
-                for handler in self.handlers_map.get(payload["action"], []):
-                    # If theres any handler "subscribed" to this event type..
-                    try:
-                        self.log.info(f"Running the Handler {handler}")
-                        ayon_api.update_event(
-                            event["id"],
-                            description=(
-                                "Processing event with Handler "
-                                f"{payload['action']}..."
-                            ),
-                            status="in_progress",
-                        )
-                        self.log.debug(
-                            f"processing event {pformat(payload)}")
-                        handler.process_event(
-                            self,
-                            payload,
-                        )
-                    except Exception:
-                        failed = True
-                        self.log.error(
-                            f"Unable to process handler {handler.__name__}",
-                            exc_info=True
-                        )
-                        ayon_api.update_event(
-                            event["id"],
-                            status="failed",
-                            description=(
-                                "An error occurred while processing"
-                                f"{event_id_text}"
-                            ),
-                            payload={
-                                "message": traceback.format_exc(),
-                            },
-                        )
-
-                if not failed:
-                    self.log.info(
-                        "Event has been processed... setting to finished!")
-
-                    ayon_api.update_event(
-                        event["id"],
-                        description=f"Event processed successfully{event_id_text}",
-                        status="finished",
-                    )
+                backoff.reset()
+                if not self._process_event(event):
+                    # Give a short Flow or AYON hiccup time to pass before
+                    # the server offers the failed event again.
+                    time.sleep(EVENT_RETRY_DELAY)
 
             except Exception:
-                self.log.error(traceback.format_exc())
+                self.log.error("Unable to process events.", exc_info=True)
+                if event:
+                    set_event_failed(
+                        event["id"],
+                        "An error occurred while processing the event.",
+                        traceback.format_exc(),
+                    )
+                    time.sleep(EVENT_RETRY_DELAY)
+                else:
+                    # Nothing enrolled: AYON is unreachable, wait longer
+                    # after each attempt.
+                    backoff.wait()
+
+    def _process_event(self, event) -> bool:
+        """Run the handlers registered for an enrolled event.
+
+        Returns:
+            bool: Whether all handlers succeeded.
+        """
+        # Get source event because it is having payload to process
+        source_event = ayon_api.get_event(event["dependsOn"])
+        payload = source_event["payload"]
+        summary = source_event["summary"]
+
+        if source_sg_event_id := summary.get("sg_event_id"):
+            event_id_text = (
+                f". Shotgrid Event ID: {source_sg_event_id}."
+            )
+        else:
+            event_id_text = "."
+
+        if not payload:
+            # TODO: maybe remove this - unrealistic scenario
+            ayon_api.update_event(
+                event["id"],
+                description=(
+                    f"Unable to process the event{event_id_text} > "
+                    f"<{source_event['id']}> since it has no "
+                    "Shotgrid Payload!"
+                ),
+                status="finished"
+            )
+            return True
+
+        failed = False
+        for handler in self.handlers_map.get(payload["action"], []):
+            # If theres any handler "subscribed" to this event type..
+            try:
+                self.log.info(f"Running the Handler {handler}")
+                ayon_api.update_event(
+                    event["id"],
+                    description=(
+                        "Processing event with Handler "
+                        f"{payload['action']}..."
+                    ),
+                    status="in_progress",
+                )
+                self.log.debug(
+                    f"processing event {pformat(payload)}")
+                handler.process_event(
+                    self,
+                    payload,
+                )
+            except Exception:
+                failed = True
+                self.log.error(
+                    f"Unable to process handler {handler.__name__}",
+                    exc_info=True
+                )
+                set_event_failed(
+                    event["id"],
+                    f"An error occurred while processing{event_id_text}",
+                    traceback.format_exc(),
+                )
+
+        if failed:
+            return False
+
+        self.log.info(
+            "Event has been processed... setting to finished!")
+
+        ayon_api.update_event(
+            event["id"],
+            description=f"Event processed successfully{event_id_text}",
+            status="finished",
+        )
+        return True
 
 
 def service_main():

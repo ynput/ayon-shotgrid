@@ -46,7 +46,10 @@ def test_update_folder(hub_and_project):
 
     hub.custom_attribs_map = {"resolutionWidth": "sg_resolution_width"}
 
-    with mock.patch.object(EntityHub, "get_or_query_entity_by_id", return_value=shot_entity):
+    # no child folders or tasks inherit the attribute
+    with mock.patch.object(EntityHub, "get_or_query_entity_by_id", return_value=shot_entity), \
+         mock.patch.object(ayon_api, "get_tasks", return_value=[]), \
+         mock.patch.object(ayon_api, "get_folders", return_value=[]):
         hub.react_to_ayon_event(ay_event)
 
     result = mg.find("Shot", [["project", "is", project]], ["sg_resolution_width"])[0]
