@@ -441,7 +441,8 @@ class ShotgridListener:
             TimeoutError,
             requests.exceptions.ConnectionError,
             requests.exceptions.Timeout,
-            ayon_api.exceptions.ServerNotReached,
+            # ayon_api reports connection errors and timeouts as ServerError
+            ayon_api.exceptions.ServerError,
         ):
             # AYON is unreachable, retry without counting it against the
             # event.
