@@ -28,8 +28,15 @@ from service_base import (
     EVENT_RETRY_DELAY,
     ErrorBackoff,
     ServiceConfig,
+    get_custom_attribs_map,
+    get_custom_attribs_types,
     set_event_failed,
 )
+
+
+# Cached project hubs are rebuilt after this many seconds, so changes in
+# project settings and in the Flow project are picked up.
+HUB_CACHE_TTL = 300
 
 
 class ShotgridTransmitter:
@@ -214,40 +221,41 @@ class ShotgridTransmitter:
         return project_names
 
     def _get_hub(self, project_name):
-        hub = self._cached_hubs.get(project_name)
+        """Get the hub of a project, with fresh AYON entities.
 
-        if not hub:
-            ay_project = ayon_api.get_project(project_name)
-            project_code = ay_project["code"]
+        Hubs are cached for HUB_CACHE_TTL seconds. Their AYON entities are
+        reset on every call, so each event sees the current state of AYON
+        (a cached entity would carry a name from before a rename).
+        """
+        hub, created = self._cached_hubs.get(project_name, (None, 0))
+        if hub is not None and time.monotonic() - created < HUB_CACHE_TTL:
+            hub.reset_entity_hub()
+            return hub
 
-            settings = ayon_api.get_service_addon_settings(project_name)
-            sett_custom_attribs_map = (settings["compatibility_settings"]
-                                               ["custom_attribs_map"])
-            custom_attribs_map = (
-                self._prepare_custom_attribs_map(sett_custom_attribs_map)
-            )
-            custom_attribs_types = (
-                self._prepare_custom_attribs_types(sett_custom_attribs_map)
-            )
-            sg_enabled_entities = (
-                settings["compatibility_settings"]["shotgrid_enabled_entities"]
-            )
+        ay_project = ayon_api.get_project(project_name)
+        project_code = ay_project["code"]
 
-            hub = AyonShotgridHub(
-                self.get_sg_connection(),
-                project_name,
-                project_code,
-                sg_project_code_field=self.sg_project_code_field,
-                custom_attribs_map=custom_attribs_map,
-                custom_attribs_types=custom_attribs_types,
-                sg_enabled_entities=sg_enabled_entities,
-            )
+        settings = ayon_api.get_service_addon_settings(project_name)
+        hub = AyonShotgridHub(
+            self.get_sg_connection(),
+            project_name,
+            project_code,
+            sg_project_code_field=self.sg_project_code_field,
+            custom_attribs_map=get_custom_attribs_map(settings),
+            custom_attribs_types=get_custom_attribs_types(settings),
+            sg_enabled_entities=(
+                settings["compatibility_settings"]
+                ["shotgrid_enabled_entities"]
+            ),
+        )
 
-            # Do not cache the hub object
-            # if the SG project does not exist (yet?).
-            # This is to force refresh on next event.
-            if hub.sg_project is not None:
-                self._cached_hubs[project_name] = hub
+        # Do not cache the hub object
+        # if the SG project does not exist (yet?).
+        # This is to force refresh on next event.
+        if hub.sg_project is not None:
+            self._cached_hubs[project_name] = (hub, time.monotonic())
+        else:
+            self._cached_hubs.pop(project_name, None)
 
         return hub
 
@@ -384,35 +392,6 @@ class ShotgridTransmitter:
         for event in finished_events:
             return event
         return None
-
-    def _prepare_custom_attribs_map(
-        self,
-        custom_attribs_map: dict[str, str]
-    ) -> dict[str, str]:
-        """Returns dict of synced AYON attributes to SG attribute."""
-        custom_attribs = {
-            attr["ayon"]: attr["sg"]
-            for attr in custom_attribs_map
-            if attr["sg"]
-        }
-        custom_attribs.update({
-            "status": "status_list",
-            "tags": "tags",
-            "assignees": "task_assignees"
-        })
-
-        return custom_attribs
-
-    def _prepare_custom_attribs_types(
-        self,
-        custom_attribs_map: dict[str, str]
-    ) -> dict[str, tuple[str, str]]:
-        """Returns dict of tuples with data types of synced attributes."""
-        return {
-            attr["sg"]: (attr["type"], attr["scope"])
-            for attr in custom_attribs_map
-            if attr["sg"]
-        }
 
 
 def service_main():
