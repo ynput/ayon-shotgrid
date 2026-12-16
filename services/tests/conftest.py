@@ -1,3 +1,5 @@
+from unittest import mock
+
 import pytest
 
 from shotgun_api3.lib import mockgun
@@ -40,6 +42,13 @@ class MockEntityHub(EntityHub):
 
 class MockFolderEntity(FolderEntity):
     pass
+
+
+@pytest.fixture(autouse=True)
+def ayon_project_not_found():
+    """No AYON server in tests, hubs see their AYON project as missing."""
+    with mock.patch("ayon_api.get", return_value=mock.Mock(status_code=404)):
+        yield
 
 
 @pytest.fixture
