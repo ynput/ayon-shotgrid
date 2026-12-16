@@ -1,7 +1,4 @@
-"""Settings, Flow session and error handling shared by the services.
-
-The leecher, processor and transmitter read the same addon settings and
-open the same kind of Flow session, so that code lives here once.
+"""Utilities, Flow session and error handling shared by the services.
 """
 import dataclasses
 import time
@@ -89,6 +86,7 @@ class ServiceConfig:
         service_settings = settings["service_settings"]
 
         shotgrid_secret = ayon_api.get_secret(service_settings["script_key"])
+
         # A list is returned when the secret name is empty.
         if isinstance(shotgrid_secret, list):
             raise ValueError(
@@ -114,9 +112,8 @@ class ServiceConfig:
         sg_url = settings["shotgrid_server"]
         if not sg_url:
             raise ValueError(
-                "Addon is missing settings, check "
-                "'AYON > Studio Settings > Shotgrid' and fill out all "
-                "the fields."
+                "Shotgrid URL is missing in settings, check "
+                "'AYON > Studio Settings > Shotgrid'"
             )
 
         try:

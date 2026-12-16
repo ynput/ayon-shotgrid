@@ -223,19 +223,6 @@ class ShotgridProcessor:
         else:
             event_id_text = "."
 
-        if not payload:
-            # TODO: maybe remove this - unrealistic scenario
-            ayon_api.update_event(
-                event["id"],
-                description=(
-                    f"Unable to process the event{event_id_text} > "
-                    f"<{source_event['id']}> since it has no "
-                    "Shotgrid Payload!"
-                ),
-                status="finished"
-            )
-            return True
-
         failed = False
         for handler in self.handlers_map.get(payload["action"], []):
             # If theres any handler "subscribed" to this event type..
