@@ -106,20 +106,6 @@ def create_sg_entity_from_ayon_event(
         sg_parent_entity = _get_sg_parent_entity(
             sg_session, ay_entity, ayon_event)
 
-        sg_entity = create_new_sg_entity(
-            ay_entity,
-            sg_session,
-            sg_project,
-            sg_parent_entity,
-            sg_enabled_entities,
-            sg_project_code_field,
-            custom_attribs_map,
-            addon_settings,
-            ayon_event["project"]
-        )
-        if not sg_entity:
-            log.warning(f"Couldn't create SG entity for '{ay_id}")
-
         if (
             ay_entity.entity_type == "folder"
             and ay_entity.folder_type == "AssetCategory"
@@ -127,9 +113,25 @@ def create_sg_entity_from_ayon_event(
             # AssetCategory is special, we don't want to create it in Shotgrid
             # but we need to assign Shotgrid ID and Type to it
             sg_entity = {
-                "id": ay_entity.name.lower(),
-                "type": "AssetCategory"
+                "attribs": {
+                    SHOTGRID_ID_ATTRIB: ay_entity.name.lower(),
+                    SHOTGRID_TYPE_ATTRIB: "AssetCategory",
+                }
             }
+        else:
+            sg_entity = create_new_sg_entity(
+                ay_entity,
+                sg_session,
+                sg_project,
+                sg_parent_entity,
+                sg_enabled_entities,
+                sg_project_code_field,
+                custom_attribs_map,
+                addon_settings,
+                ayon_event["project"]
+            )
+            if not sg_entity:
+                log.warning(f"Couldn't create SG entity for '{ay_id}")
 
         if not sg_entity:
             if hasattr(ay_entity, "folder_type"):
@@ -413,6 +415,13 @@ def update_sg_entity_from_ayon_event(
             else:
                 log.warning(f"Could not create SG entity from {ay_entity}.")
             return None
+
+    if sg_entity_type == "AssetCategory":
+        log.info(
+            f"AssetCategory '{ay_entity.name}' has no entity in Shotgrid, "
+            "nothing to update."
+        )
+        return None
 
     try:
         sg_field_name = "code"
