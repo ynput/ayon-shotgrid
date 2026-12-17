@@ -51,6 +51,7 @@ from ayon_api.entity_hub import EntityHub
 
 import validate
 from utils import get_logger
+from service_base import BUILTIN_ATTRIBS_MAP
 
 
 PROJECT_NAME_REGEX = re.compile("^[a-zA-Z0-9_]+$")
@@ -79,11 +80,6 @@ class AyonShotgridHub:
     """
 
     log = get_logger(__file__)
-    custom_attribs_map = {
-        "status": "status_list",
-        "tags": "tags",
-        "assignees": "task_assignees"
-    }
 
     def __init__(self,
         sg_connection,
@@ -118,9 +114,12 @@ class AyonShotgridHub:
         else:
             self.sg_project_code_field = "code"
 
-        # add custom attributes from settings
-        if custom_attribs_map:
-            self.custom_attribs_map.update(custom_attribs_map)
+        # add custom attributes from settings, per hub: a shared dict would
+        # mix the mappings of different projects
+        self.custom_attribs_map = {
+            **BUILTIN_ATTRIBS_MAP,
+            **(custom_attribs_map or {}),
+        }
 
         self.custom_attribs_types = custom_attribs_types
 
@@ -198,6 +197,15 @@ class AyonShotgridHub:
             self.log.warning(f"Project {project_name} does not exist in Shotgrid. ")
             self._sg_project = None
 
+    def reset_entity_hub(self):
+        """Drop AYON entities loaded so far, they are fetched again on use.
+
+        A hub kept between events would otherwise work with entities as they
+        were when first loaded.
+        """
+        if self._ay_project is not None:
+            self._ay_project = EntityHub(self.project_name)
+
     def create_project(self):
         """Create project in AYON and Shotgrid.
         """
@@ -225,7 +233,7 @@ class AyonShotgridHub:
 
         self.create_sg_attributes()
         if self._sg_project is None:
-            self.log.info(f"Creating Shotgrid project {self.project_name} (self.project_code).")
+            self.log.info(f"Creating Shotgrid project {self.project_name} ({self.project_code}).")
             self._sg_project = self._sg.create(
                 "Project",
                 {
@@ -476,13 +484,30 @@ class AyonShotgridHub:
                     self.settings
                 )
             case "entity.task.attrib_changed" | "entity.folder.attrib_changed":
-                attrib_key = next(iter(ayon_event["payload"]["newValue"]))
-                if attrib_key not in self.custom_attribs_map:
+                new_attribs = ayon_event["payload"]["newValue"]
+                if "attribs" in new_attribs:
+                    new_attribs = new_attribs["attribs"]
+
+                # One event can change several attributes, keep the mapped
+                mapped_attribs = {
+                    key: value
+                    for key, value in new_attribs.items()
+                    if key in self.custom_attribs_map
+                }
+                if not mapped_attribs:
                     self.log.warning(
-                        f"Updating attribute '{attrib_key}' from AYON to SG "
-                        f"not supported: {self.custom_attribs_map}."
+                        f"Updating attributes {list(new_attribs)} from AYON "
+                        f"to SG not supported: {self.custom_attribs_map}."
                     )
                     return
+
+                ayon_event = {
+                    **ayon_event,
+                    "payload": {
+                        **ayon_event["payload"],
+                        "newValue": mapped_attribs,
+                    },
+                }
                 update_sg_entity_from_ayon_event(
                     ayon_event,
                     self._sg,

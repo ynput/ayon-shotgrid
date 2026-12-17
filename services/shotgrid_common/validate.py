@@ -89,7 +89,7 @@ def _validate_project_statuses_mapping(
         disabled_statuses = status_data["hidden_values"]["value"]
         sg_statuses = [
             status for status in statuses
-            if statuses not in disabled_statuses
+            if status not in disabled_statuses
         ]
 
         entity_type = (
@@ -103,7 +103,7 @@ def _validate_project_statuses_mapping(
                 continue
 
             for sg_status in sg_statuses:
-                if ay_status.short_name == sg_status:
+                if ay_status.short_name.lower() == sg_status.lower():
                     syncable_statuses.append(sg_status)
 
         if syncable_statuses:

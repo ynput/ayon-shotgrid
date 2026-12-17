@@ -397,6 +397,38 @@ def test_leecher_retries_cursor_query():
     leecher.sg_session.find_one.assert_not_called()
 
 
+def test_transmitter_hub_cache():
+    """ Cached hubs get fresh AYON entities and expire. """
+    trans = make_transmitter()
+    trans.sg_project_code_field = "code"
+    trans.get_sg_connection = mock.MagicMock()
+    settings = {
+        "compatibility_settings": {
+            "custom_attribs_map": [],
+            "shotgrid_enabled_entities": ["Shot"],
+        }
+    }
+    with mock.patch.object(
+        transmitter, "AyonShotgridHub"
+    ) as hub_cls, mock.patch.object(
+        transmitter.ayon_api, "get_project", return_value={"code": "tst"}
+    ), mock.patch.object(
+        transmitter.ayon_api,
+        "get_service_addon_settings",
+        return_value=settings,
+    ), mock.patch.object(transmitter.time, "monotonic") as monotonic:
+        monotonic.return_value = 1000
+        hub = trans._get_hub("test")
+        monotonic.return_value = 1100
+        assert trans._get_hub("test") is hub
+        hub.reset_entity_hub.assert_called_once()
+
+        monotonic.return_value = 1000 + transmitter.HUB_CACHE_TTL + 1
+        trans._get_hub("test")
+
+    assert hub_cls.call_count == 2
+
+
 def test_transmitter_expires_interrupted_comment_runs():
     """ A comment sync run interrupted by a crash stays pending: a recent
     one blocks a parallel run, an old one is marked failed. """
