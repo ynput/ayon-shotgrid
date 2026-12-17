@@ -168,10 +168,16 @@ class AyonShotgridHub:
 
         self._project_name = project_name
 
+        # Only a missing project means "does not exist". Other errors (server
+        # unreachable, timeouts) are raised, so the event is retried instead
+        # of being reported as processed.
         try:
             self._ay_project = EntityHub(project_name)
             self._ay_project.project_entity
-        except Exception:
+        except ValueError:
+            # EntityHub reports an unreachable server as "not found" too
+            if ayon_api.get(f"projects/{project_name}").status_code != 404:
+                raise
             self.log.warning(f"Project {project_name} does not exist in AYON.")
             self._ay_project = None
 
@@ -188,7 +194,7 @@ class AyonShotgridHub:
                 self.project_name,
                 custom_fields=custom_fields
             )
-        except Exception:
+        except ValueError:
             self.log.warning(f"Project {project_name} does not exist in Shotgrid. ")
             self._sg_project = None
 
