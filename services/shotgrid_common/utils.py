@@ -2208,18 +2208,22 @@ def create_new_sg_entity(
         and ay_entity.folder_type == "Asset"
     ):
         sg_type = "Asset"
-        # The parent folder gives the asset type. An AssetCategory folder
-        # keeps the Shotgrid asset type as its label. Assets directly under
-        # the project have no type.
+        # The parent folder label or name gives the asset type, matched
+        # without case since Shotgrid only accepts its listed values. Assets
+        # directly under the project have no type.
         asset_type = None
         parent_entity = ay_entity.parent
         if parent_entity is not None and parent_entity.entity_type != "project":
-            if parent_entity.folder_type == "AssetCategory":
-                asset_type = (
-                    parent_entity.label or parent_entity.name.capitalize()
-                )
-            else:
-                asset_type = parent_entity.name.capitalize()
+            valid_types = sg_session.schema_field_read(
+                "Asset", "sg_asset_type"
+            )["sg_asset_type"]["properties"]["valid_values"]["value"]
+            types_by_lower = {
+                valid_type.lower(): valid_type for valid_type in valid_types
+            }
+            asset_type = (
+                types_by_lower.get((parent_entity.label or "").lower())
+                or types_by_lower.get(parent_entity.name.lower())
+            )
 
         log.debug(f"Creating Asset '{ay_entity.name}' of type '{asset_type}'")
 

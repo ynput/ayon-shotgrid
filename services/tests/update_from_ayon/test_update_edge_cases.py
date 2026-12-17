@@ -210,19 +210,34 @@ def test_task_attrib_reset_to_inherit(hub_and_project):
     assert sg_task["sg_resolution_width"] == 1920
 
 
-def test_create_asset_under_asset_category(hub_and_project):
+@pytest.mark.parametrize(
+    "name, label, expected",
+    [
+        ("matte_painting", "Matte Painting", "Matte Painting"),
+        ("matte_painting", "matte painting", "Matte Painting"),
+        # the AYON UI fills the label with the folder name
+        ("character", "character", "Character"),
+        ("fx", "FX", "FX"),
+        ("prop", None, "Prop"),
+        ("PROP", "", "Prop"),
+        ("creature", "Creature", None),
+    ],
+)
+def test_create_asset_under_asset_category(
+    hub_and_project, name, label, expected
+):
     """ #250: an Asset in an AssetCategory folder is created in Flow with the
-    category as its asset type. """
+    category as its asset type, whatever the case of its label or name. """
     entity_hub = hub_and_project["entity_hub"]
     project_entity = hub_and_project["project_entity"]
     category = FolderEntity(
-        "matte_painting",
+        name,
         "AssetCategory",
         parent_id=project_entity.id,
-        label="Matte Painting",
+        label=label,
         entity_hub=entity_hub,
         attribs={
-            constants.SHOTGRID_ID_ATTRIB: "matte_painting",
+            constants.SHOTGRID_ID_ATTRIB: name,
             constants.SHOTGRID_TYPE_ATTRIB: "AssetCategory",
         },
     )
@@ -245,7 +260,7 @@ def test_create_asset_under_asset_category(hub_and_project):
         ["code", "sg_asset_type", constants.CUST_FIELD_CODE_ID],
     )
     assert sg_asset["code"] == "sky"
-    assert sg_asset["sg_asset_type"] == "Matte Painting"
+    assert sg_asset["sg_asset_type"] == expected
     assert asset.attribs[constants.SHOTGRID_ID_ATTRIB] == sg_asset["id"]
 
 
