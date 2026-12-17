@@ -264,6 +264,60 @@ def test_create_asset_under_asset_category(
     assert asset.attribs[constants.SHOTGRID_ID_ATTRIB] == sg_asset["id"]
 
 
+def test_create_asset_category(hub_and_project):
+    """ An AssetCategory has no Flow entity, it only gets its Flow link. """
+    entity_hub = hub_and_project["entity_hub"]
+    project_entity = hub_and_project["project_entity"]
+    category = FolderEntity(
+        "Character",
+        "AssetCategory",
+        parent_id=project_entity.id,
+        entity_hub=entity_hub,
+    )
+    _register(entity_hub, project_entity, category)
+
+    with mock.patch.object(
+        hub_and_project["mg"], "create"
+    ) as sg_create, mock.patch.object(
+        utils, "get_sg_entity_parent_field", return_value="project"
+    ):
+        _react(
+            hub_and_project,
+            category,
+            _event("entity.folder.created", None, entity_id=category.id),
+        )
+
+    sg_create.assert_not_called()
+    assert category.attribs[constants.SHOTGRID_ID_ATTRIB] == "character"
+    assert category.attribs[constants.SHOTGRID_TYPE_ATTRIB] == "AssetCategory"
+
+
+@pytest.mark.parametrize(
+    "topic, new_value",
+    [
+        ("entity.folder.label_changed", "Characters"),
+        ("entity.folder.status_changed", "Final"),
+    ],
+)
+def test_update_asset_category(hub_and_project, topic, new_value):
+    """ An AssetCategory has no Flow entity, its changes are not pushed. """
+    category = FolderEntity(
+        "character",
+        "AssetCategory",
+        parent_id=None,
+        entity_hub=hub_and_project["entity_hub"],
+        attribs={
+            constants.SHOTGRID_ID_ATTRIB: "character",
+            constants.SHOTGRID_TYPE_ATTRIB: "AssetCategory",
+        },
+    )
+
+    with mock.patch.object(hub_and_project["mg"], "update") as sg_update:
+        _react(hub_and_project, category, _event(topic, new_value))
+
+    sg_update.assert_not_called()
+
+
 def test_create_asset_at_project_root(hub_and_project):
     """ An Asset right under the project gets no asset type. """
     entity_hub = hub_and_project["entity_hub"]
