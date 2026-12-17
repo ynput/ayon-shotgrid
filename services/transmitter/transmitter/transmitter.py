@@ -25,6 +25,7 @@ from constants import (
 
 from utils import get_logger
 from service_base import (
+    CONNECTION_ERRORS,
     EVENT_RETRY_DELAY,
     ErrorBackoff,
     ServiceConfig,
@@ -135,6 +136,10 @@ class ShotgridTransmitter:
                 last_comments_sync = now
                 try:
                     self._sync_comments()
+                except CONNECTION_ERRORS as exc:
+                    self.log.error(
+                        f"Unable to sync comments to Shotgrid ({exc})."
+                    )
                 except Exception:
                     self.log.error(
                         "Unable to sync comments to Shotgrid.", exc_info=True
@@ -310,6 +315,12 @@ class ShotgridTransmitter:
             # must not stop comment sync for the other projects.
             try:
                 synced_comments += hub.sync_comments(activities_after_date)
+            except CONNECTION_ERRORS as exc:
+                failed_projects.append(hub.project_name)
+                self.log.warning(
+                    f"Failed to sync comments of project {hub.project_name} "
+                    f"({exc})."
+                )
             except Exception:
                 failed_projects.append(hub.project_name)
                 self.log.warning(
@@ -346,6 +357,13 @@ class ShotgridTransmitter:
         for project_name in self._get_sync_project_names():
             try:
                 hub = self._get_hub(project_name)
+            except CONNECTION_ERRORS as exc:
+                failed_projects.append(project_name)
+                self.log.warning(
+                    f"Unable to prepare comment sync of {project_name} "
+                    f"({exc})."
+                )
+                continue
             except Exception:
                 failed_projects.append(project_name)
                 self.log.warning(

@@ -18,6 +18,7 @@ from utils import (
     get_event_hash,
 )
 from service_base import (
+    CONNECTION_ERRORS,
     ErrorBackoff,
     ServiceConfig,
     get_custom_attribs_map,
@@ -30,7 +31,6 @@ from constants import (
 )
 
 import ayon_api
-import requests
 
 # A Flow event that keeps failing to dispatch is skipped after this many
 # attempts, so it cannot stall the leecher.
@@ -312,6 +312,13 @@ class ShotgridListener:
         while True:
             try:
                 found_events = self._leech_events()
+            except CONNECTION_ERRORS as exc:
+                self.log.error(
+                    f"Unable to reach Flow or AYON ({exc}), retrying in "
+                    f"{backoff.delay:.0f} seconds."
+                )
+                backoff.wait()
+                continue
             except Exception:
                 self.log.error(
                     "Unable to leech Flow events, retrying in "
@@ -436,14 +443,7 @@ class ShotgridListener:
                 raise
             self._handle_dispatch_error(event)
 
-        except (
-            ConnectionError,
-            TimeoutError,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-            # ayon_api reports connection errors and timeouts as ServerError
-            ayon_api.exceptions.ServerError,
-        ):
+        except CONNECTION_ERRORS:
             # AYON is unreachable, retry without counting it against the
             # event.
             raise

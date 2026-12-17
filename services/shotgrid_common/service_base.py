@@ -5,6 +5,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import ayon_api
+import requests
 import shotgun_api3
 
 import validate
@@ -19,6 +20,14 @@ DEFAULT_POLLING_FREQUENCY = 10
 # failures do not grow the error backoff: one bad event must not slow down
 # the events after it.
 EVENT_RETRY_DELAY = 2
+
+CONNECTION_ERRORS = (
+    ConnectionError,
+    TimeoutError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    ayon_api.exceptions.ServerError,
+)
 
 # AYON entity fields synced next to the custom attributes from settings.
 BUILTIN_ATTRIBS_MAP = {
