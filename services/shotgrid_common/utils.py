@@ -2411,6 +2411,9 @@ def update_movie_paths(
     if not sg_version_id:
         raise ValueError(f"Version '{ay_version_id} not yet synched to SG.")
 
+    # AYON stores the Flow id as a string, Flow API expects an integer.
+    sg_version_id = int(sg_version_id)
+
     sg_session.update(
         sg_version_type,
         sg_version_id,
@@ -2438,6 +2441,9 @@ def upload_ay_reviewable_to_sg(
 
     if not sg_version_id:
         raise ValueError(f"Version '{ay_version_id} not yet synched to SG.")
+
+    # AYON stores the Flow id as a string, Flow API expects an integer.
+    sg_version_id = int(sg_version_id)
 
     get_revieawables_url = (
         f"projects/{ay_project_name}/versions/{ay_version_id}/reviewables"
