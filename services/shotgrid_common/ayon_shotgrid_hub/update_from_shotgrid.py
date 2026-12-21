@@ -218,6 +218,60 @@ def create_ay_entity_from_sg_event(
     return ay_entity
 
 
+def sync_ay_entity_list_items(
+    project_name: str,
+    list_id: str,
+    version_ids: List[str],
+):
+    """Make the items of an AYON entity list match the given versions.
+
+    Only versions that are no longer in the list are removed and only
+    versions that are new to the list are added. Items that stay keep
+    their id, position, attributes and data, so anything stored on them
+    in AYON (for example the review section they were moved to) is kept.
+
+    Replacing all items instead would recreate every item with a new id
+    and empty data.
+
+    Args:
+        project_name (str): AYON project name.
+        list_id (str): AYON entity list id.
+        version_ids (List[str]): AYON version ids the list should hold,
+            in ShotGrid order.
+    """
+    entity_list = ayon_api.get_entity_list_rest(project_name, list_id)
+    current_items = (entity_list or {}).get("items") or []
+
+    wanted_ids = set(version_ids)
+    current_ids = {item["entityId"] for item in current_items}
+
+    items_to_remove = [
+        {"id": item["id"]}
+        for item in current_items
+        if item["entityId"] not in wanted_ids
+    ]
+    # Keep ShotGrid order for new items and skip duplicates
+    items_to_add = [
+        {"entityId": version_id}
+        for version_id in dict.fromkeys(version_ids)
+        if version_id not in current_ids
+    ]
+
+    endpoint = f"/projects/{project_name}/lists/{list_id}/items"
+    if items_to_remove:
+        log.info(f"\t- removing {len(items_to_remove)} item(s)")
+        ayon_api.raw_patch(
+            endpoint,
+            json={"items": items_to_remove, "mode": "delete"},
+        )
+    if items_to_add:
+        log.info(f"\t- adding {len(items_to_add)} item(s)")
+        ayon_api.raw_patch(
+            endpoint,
+            json={"items": items_to_add, "mode": "merge"},
+        )
+
+
 def sync_ay_entity_list_from_sg_event(
     sg_event_meta: Dict,
     sg_project: Dict,
@@ -297,18 +351,11 @@ def sync_ay_entity_list_from_sg_event(
                     "attrib": {"sg_id": playlist["id"]},
                 }
             )
-            if ay_version_items:
-                ayon_api.raw_patch(
-                    f"/projects/{sg_project['name']}/lists/{playlist['sg_ayon_id']}/items",
-                    json={"items": ay_version_items, "mode": "replace"},
-                )
-
-            # Empty list, delete all items.
-            # raw_patch or items=[] and mode="replace" does not clean the list.
-            else:
-                current = ayon_api.get_entity_list_rest(sg_project["name"], playlist["sg_ayon_id"])
-                for item in current.get("items", []):
-                    ayon_api.delete_entity_list_item(sg_project["name"], playlist["sg_ayon_id"], item["id"])
+            sync_ay_entity_list_items(
+                sg_project["name"],
+                playlist["sg_ayon_id"],
+                [item["entityId"] for item in ay_version_items],
+            )
 
             ayon_api.update_entity_list(    # and update active attrib here
                 project_name=sg_project["name"],
